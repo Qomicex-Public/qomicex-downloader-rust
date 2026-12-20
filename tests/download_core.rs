@@ -922,6 +922,120 @@ async fn expected_size_mismatch_fails_without_leaving_file() {
 /// 仍拿原始 URL 发 Range 请求 → 每段 404 → 重试耗尽 → 降级整文件。表现为进度长时间
 /// 停在 0%，然后瞬间 100%（CurseForge edge.forgecdn.net 的真实症状）。
 #[tokio::test]
+async fn redirect_to_h1_host_learns_source_and_avoids_resend() {
+    let landing = MockServer::start_on("127.0.0.2", 8 * 1024, Behavior::default()).await;
+    let landing_url = landing.url("/file");
+    let source = MockServer::start(
+        8 * 1024,
+        Behavior {
+            redirect_to: Some(landing_url),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("h1-learn");
+    let opts = DownloadOptions {
+        h1_parallel_hosts: vec!["127.0.0.2".to_string()],
+        max_retries: 0,
+        segment_rounds: 1,
+        ..fast_opts()
+    };
+    let m = DownloadManager::new(opts, 2);
+    let mut rx = m.subscribe();
+
+    let dest = dir.join("learn.bin");
+    let id = m.add(DownloadTask::new(source.url("/redir"), dest.clone()));
+    assert_eq!(
+        wait_state(&m, id, TaskState::Completed, Duration::from_secs(20)).await,
+        TaskState::Completed
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), *landing.data);
+    let events = drain_events(&mut rx);
+    assert!(
+        events.iter().any(
+            |e| matches!(e, DownloadEvent::Log { message, .. } if message.contains("重定向落地 H1 主机"))
+        ),
+        "应记录重定向落地 H1 主机的学习日志"
+    );
+    assert_eq!(
+        source.plain_gets(),
+        2,
+        "未知重定向源首次应经 H2 后再用 H1 重发一次（2 次 GET /redir）"
+    );
+    assert_eq!(landing.plain_gets(), 2, "落地主机对应收到 2 次请求");
+
+    // 同源后续任务应直接走 H1，不再多打一次 302。
+    let dest2 = dir.join("learn2.bin");
+    let id2 = m.add(DownloadTask::new(source.url("/redir"), dest2.clone()));
+    assert_eq!(
+        wait_state(&m, id2, TaskState::Completed, Duration::from_secs(20)).await,
+        TaskState::Completed
+    );
+    assert_eq!(std::fs::read(&dest2).unwrap(), *landing.data);
+    assert_eq!(
+        source.plain_gets(),
+        3,
+        "学习后同源第二个任务应一次命中，不再重发"
+    );
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn known_h1_redirect_source_is_not_resent() {
+    let server = MockServer::start_on("127.0.0.2", 8 * 1024, Behavior::default()).await;
+    let url = server.url("/redir");
+    let dir = tmp_dir("h1-known");
+    let dest = dir.join("known.bin");
+    let opts = DownloadOptions {
+        h1_parallel_hosts: vec!["127.0.0.2".to_string()],
+        max_retries: 0,
+        segment_rounds: 1,
+        ..fast_opts()
+    };
+    let m = DownloadManager::new(opts, 1);
+    let id = m.add(DownloadTask::new(url, dest.clone()));
+    assert_eq!(
+        wait_state(&m, id, TaskState::Completed, Duration::from_secs(20)).await,
+        TaskState::Completed
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.data);
+    assert_eq!(
+        server.plain_gets(),
+        2,
+        "列表内 H1 源只应发生 302 + 落地 GET，不触发 H1 重发"
+    );
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failover_from_404_primary_to_h1_mirror() {
+    let primary_srv = MockServer::start(8 * 1024, Behavior::default()).await;
+    let mirror = MockServer::start_on("127.0.0.2", 8 * 1024, Behavior::default()).await;
+    let primary = primary_srv.url("/status404");
+    let mirror_url = mirror.url("/file");
+    let dir = tmp_dir("h1-mirror");
+    let dest = dir.join("mirror.bin");
+    let opts = DownloadOptions {
+        h1_parallel_hosts: vec!["127.0.0.2".to_string()],
+        max_retries: 0,
+        segment_rounds: 1,
+        ..fast_opts()
+    };
+    let m = DownloadManager::new(opts, 1);
+    let task = DownloadTask::new(primary, dest.clone()).with_mirrors(vec![mirror_url]);
+    let id = m.add(task);
+    assert_eq!(
+        wait_state(&m, id, TaskState::Completed, Duration::from_secs(20)).await,
+        TaskState::Completed
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), *mirror.data);
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn redirector_rejecting_range_downloads_on_resolved_url() {
     // 限速 1MB/s：512KB 约需 0.5s，配合 20ms 的上报间隔可稳定产生中间进度采样。
     // 不限速时 loopback 传输可能比一个上报周期还短，断言会变成时序抽奖。

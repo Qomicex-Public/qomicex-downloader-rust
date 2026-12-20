@@ -160,6 +160,36 @@ pub struct DownloadOptions {
     pub h1_parallel_hosts: Vec<String>,
 }
 
+impl DownloadOptions {
+    /// 该主机是否需要强制走 HTTP/1.1 并行连接（精确或子域匹配，忽略端口）。
+    pub fn host_needs_h1(&self, host: &str) -> bool {
+        if self.http1_parallel {
+            return true;
+        }
+        let host = normalize_host(host);
+        self.h1_parallel_hosts.iter().any(|entry| {
+            let entry = normalize_host(entry);
+            if entry.is_empty() {
+                return false;
+            }
+            host == entry || host.ends_with(&format!(".{entry}"))
+        })
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    if host.starts_with('[') {
+        return host;
+    }
+    match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            h.to_string()
+        }
+        _ => host,
+    }
+}
+
 impl Default for DownloadOptions {
     fn default() -> Self {
         Self {

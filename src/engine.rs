@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Qomicex Launcher Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -57,8 +57,6 @@ pub(crate) struct RunContext {
     pub h1: reqwest::Client,
     /// HTTP/3 客户端（仅在编译期 feature + 运行时开关同时启用时存在）。
     pub h3: Option<reqwest::Client>,
-    /// 当前是否使用 HTTP/1.1 并行（本任务已按来源路由定案，不动态翻转）。
-    pub use_h1: AtomicBool,
     /// 当前是否使用 HTTP/3 优先。开启后在首个连接类失败时原子翻转为 false 回退 HTTP/2。
     pub use_h3: AtomicBool,
     /// 按 (scheme, host, port) 缓存「是否支持 Range」，带 TTL 与连续失败计数。
@@ -68,6 +66,8 @@ pub(crate) struct RunContext {
     /// 一个字节都没给出来，后续文件直接把它排到最后，不必每个文件都再等一轮
     /// 看门狗。TTL 到期自动恢复尝试，避免源只是短暂抖动就被永久拉黑。
     pub dead_hosts: Arc<StdMutex<HashMap<String, Instant>>>,
+    /// 重定向学习到的需走 H1 的源主机（跨任务共享）。
+    pub learned_h1_hosts: Arc<StdMutex<HashSet<String>>>,
     /// IP 级健康表（下载器内部实现，启动器不感知）。代理生效时为 None，
     /// 此时只保留域名级拉黑。
     pub ip_health: Option<Arc<crate::dns::IpHealth>>,
@@ -321,9 +321,23 @@ impl RunContext {
         self.use_h3.load(Ordering::Relaxed) && self.h3.is_some()
     }
 
-    /// 获取当前应使用的 client 引用（不触发回退判断）。
-    fn client(&self) -> &reqwest::Client {
-        if self.use_h1.load(Ordering::Relaxed) {
+    /// 该 URL 是否应走 HTTP/1.1 并行（配置主机列表或重定向学习结果）。
+    pub(crate) fn uses_h1_for(&self, url: &str) -> bool {
+        let host = host_of(url);
+        self.options.host_needs_h1(&host) || self.learned_h1_hosts.lock().unwrap().contains(&host)
+    }
+
+    /// 记录重定向源主机：后续同源任务直接走 H1。
+    fn learn_h1_redirect(&self, host: &str) {
+        self.learned_h1_hosts
+            .lock()
+            .unwrap()
+            .insert(host.to_ascii_lowercase());
+    }
+
+    /// 按当前请求 URL 动态选择 client（H1 优先于 H3/H2）。
+    fn client_for(&self, url: &str) -> &reqwest::Client {
+        if self.uses_h1_for(url) {
             return &self.h1;
         }
         if self.h3_active() {
@@ -331,6 +345,10 @@ impl RunContext {
         } else {
             &self.h2
         }
+    }
+
+    fn h3_active_for(&self, url: &str) -> bool {
+        !self.uses_h1_for(url) && self.h3_active()
     }
 }
 
@@ -340,14 +358,15 @@ impl RunContext {
 /// `build` 负责基于传入的 client 构造完整的 RequestBuilder。
 async fn send_with_fallback<F, Fut>(
     ctx: &Arc<RunContext>,
+    url: &str,
     build: F,
 ) -> Result<reqwest::Response, reqwest::Error>
 where
     F: Fn(&reqwest::Client) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
 {
-    let was_h3 = ctx.h3_active();
-    match build(ctx.client()).await {
+    let was_h3 = ctx.h3_active_for(url);
+    match build(ctx.client_for(url)).await {
         Ok(resp) => Ok(resp),
         Err(e) if was_h3 && e.is_connect() && ctx.options.http3_fallback => {
             // HTTP/3 不可达 → 持久回退 HTTP/2 并重试一次
@@ -1434,23 +1453,46 @@ async fn try_streamed_once(
     // 超时语义与分段路径一致：仅保护「等待响应头」（TTFB），body 不限总时长、
     // 由看门狗 idle_timeout 检测断流——total timeout 会让慢源上的大文件永远
     // 无法在 60s 内传完，被反复杀掉重下。
-    let resp = match tokio::time::timeout(
-        ctx.options.timeout,
-        send_with_fallback(ctx, |client| {
-            client.get(url).headers(ctx.headers.clone()).send()
-        }),
-    )
-    .await
-    {
-        Ok(r) => r.map_err(|e| DownloadError::HttpContext {
-            context: format!("等待响应头 {url}"),
-            source: e,
-        })?,
-        Err(_) => {
-            return Err(DownloadError::Exhausted(format!(
-                "等待响应头超时 {}s（{url}）",
-                ctx.options.timeout.as_secs()
-            )));
+    let resp = {
+        let mut retried_h1 = false;
+        loop {
+            let sent = match tokio::time::timeout(
+                ctx.options.timeout,
+                send_with_fallback(ctx, url, |client| {
+                    client.get(url).headers(ctx.headers.clone()).send()
+                }),
+            )
+            .await
+            {
+                Ok(r) => r.map_err(|e| DownloadError::HttpContext {
+                    context: format!("等待响应头 {url}"),
+                    source: e,
+                })?,
+                Err(_) => {
+                    return Err(DownloadError::Exhausted(format!(
+                        "等待响应头超时 {}s（{url}）",
+                        ctx.options.timeout.as_secs()
+                    )));
+                }
+            };
+            // 源站重定向到已知 H1 落地主机：丢弃本次响应头（尚未读 body），学习该源
+            // 并用 H1 重发一次。每任务最多一次；学习后后续任务直接走 H1。
+            let landed = sent.url().clone();
+            if !retried_h1 && !ctx.uses_h1_for(url) && ctx.uses_h1_for(landed.as_str()) {
+                let source_host = host_of(url);
+                ctx.learn_h1_redirect(&source_host);
+                ctx.log_task(
+                    LogLevel::Info,
+                    format!(
+                        "重定向落地 H1 主机 {}，源 {} 改走 HTTP/1.1 并行",
+                        host_of(landed.as_str()),
+                        source_host
+                    ),
+                );
+                retried_h1 = true;
+                continue;
+            }
+            break sent;
         }
     };
     let status = resp.status();

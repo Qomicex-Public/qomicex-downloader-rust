@@ -52,6 +52,8 @@ pub struct Behavior {
     pub bad_content_range: bool,
     /// `/retry429` 前 N 次 GET 返回 429（带 Retry-After: 秒），用于验证限流退避。
     pub retry_after: Option<(u64, u32)>,
+    /// `/redir` 的 302 Location；None 时跳转到 `/file`。
+    pub redirect_to: Option<String>,
 }
 
 pub struct MockServer {
@@ -68,8 +70,12 @@ pub struct MockServer {
 
 impl MockServer {
     pub async fn start(data_size: usize, behavior: Behavior) -> Self {
+        Self::start_on("127.0.0.1", data_size, behavior).await
+    }
+
+    pub async fn start_on(bind: &str, data_size: usize, behavior: Behavior) -> Self {
         let data = Arc::new(make_data(data_size));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind((bind, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let flaky_count = Arc::new(AtomicU32::new(0));
         let conn_count = Arc::new(AtomicU32::new(0));
@@ -211,6 +217,16 @@ async fn handle_conn(
         } else {
             "HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         };
+        return write_response(&mut stream, resp.as_bytes(), &[], None).await;
+    }
+    if path == "/redir" {
+        let location = behavior
+            .redirect_to
+            .clone()
+            .unwrap_or_else(|| "/file".to_string());
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
         return write_response(&mut stream, resp.as_bytes(), &[], None).await;
     }
 
