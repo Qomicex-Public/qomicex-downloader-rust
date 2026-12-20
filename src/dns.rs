@@ -7,10 +7,10 @@
 //! 多家 CDN，解析结果随地域/时间变化：其中一部分节点很快，另一部分几乎不可用。
 //! 按域名拉黑会把好节点一起废掉，因此这里：
 //!
-//! - 自定义 [`Resolve`] 用 `lookup_host` 取地址列表，**跳过已拉黑的 IP**；
-//! - 每个 host 记录「上次返回给连接的 IP」，失败时据此归因（连接错误时拿不到
-//!   `Response::remote_addr()`，只能靠这条记录）；
-//! - 成功时用 `remote_addr()` 精确清除该 IP 的拉黑；
+//! - 自定义 [`Resolve`] 用 `lookup_host` 取地址列表，跳过已拉黑的 IP，并把全部
+//!   候选地址交给连接层，连接失败时自动回退到下一节点；
+//! - 仅当上次只返回单一候选时失败才精确拉黑该 IP；多候选依赖连接层回退与
+//!   成功响应的 `remote_addr()` 清除黑名单，避免错杀好节点；
 //! - 某个 host 的 IP **全部**不可用时会清空该 host 的黑名单（宁可再试一次，
 //!   也不要永久废掉一个域名）。
 //!
@@ -37,8 +37,8 @@ struct HostState {
     /// 轮询游标：连续失败时能换到下一个 IP，而不是一直撞同一个。
     cursor: usize,
     dead: HashMap<IpAddr, Instant>,
-    /// 上一次实际返回给连接层的 IP（失败归因用）。
-    last_served: Option<IpAddr>,
+    /// 最近一次返回给连接层的候选集合（仅单候选失败时可精确归因）。
+    last_served: Vec<IpAddr>,
 }
 
 impl HostState {
@@ -64,10 +64,12 @@ impl IpHealth {
         Arc::new(Self::default())
     }
 
-    /// 从候选地址里挑一个可用的：跳过黑名单、轮询、全黑时自愈。
-    fn pick(&self, host: &str, addrs: Vec<IpAddr>) -> Option<IpAddr> {
+    /// 按游标轮转返回全部候选：存活 IP 在前、黑名单在后；全黑时清空自愈。
+    /// 返回多地址让 hyper/reqwest 在连接失败时自动回退到下一节点，而不是
+    /// 撞死单个 IP 直到 connect timeout。
+    fn pick(&self, host: &str, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
         if addrs.is_empty() {
-            return None;
+            return Vec::new();
         }
         let mut map = self.hosts.lock().unwrap();
         let st = map.entry(host.to_string()).or_default();
@@ -81,16 +83,22 @@ impl IpHealth {
         }
 
         let n = st.addrs.len();
+        let start = st.cursor % n;
+        let mut live = Vec::with_capacity(n);
+        let mut dead = Vec::new();
         for off in 0..n {
-            let idx = (st.cursor + off) % n;
-            let ip = st.addrs[idx];
-            if !st.is_dead(&ip) {
-                st.cursor = (idx + 1) % n;
-                st.last_served = Some(ip);
-                return Some(ip);
+            let ip = st.addrs[(start + off) % n];
+            if st.is_dead(&ip) {
+                dead.push(ip);
+            } else {
+                live.push(ip);
             }
         }
-        None
+        let mut result = live;
+        result.extend(dead);
+        st.cursor = (st.cursor + 1) % n;
+        st.last_served = result.clone();
+        result
     }
 
     /// 仍在 TTL 内的解析结果（避免每个连接都重新查询 DNS）。
@@ -105,13 +113,17 @@ impl IpHealth {
         }
     }
 
-    /// 本次失败归因到 IP。返回 true 表示已按 IP 处理（调用方不必再拉黑域名）。
+    /// 本次失败归因到 IP。仅当上次只返回单一候选时才能精确拉黑该 IP；
+    /// 多候选时连接层会自动尝试其他地址，不盲目拉黑好节点。
     pub fn mark_failure(&self, host: &str) -> bool {
         let mut map = self.hosts.lock().unwrap();
         let Some(st) = map.get_mut(host) else {
             return false;
         };
-        let Some(ip) = st.last_served else {
+        if st.last_served.len() != 1 {
+            return false;
+        }
+        let Some(ip) = st.last_served.first().copied() else {
             return false;
         };
         st.dead.insert(ip, Instant::now());
@@ -135,8 +147,8 @@ impl IpHealth {
     }
 }
 
-/// 包装系统解析的 resolver：解析结果经 [`IpHealth`] 过滤，并只返回一个地址，
-/// 让「返回的 IP」与「实际连接的 IP」一一对应（归因的前提）。
+/// 包装系统解析的 resolver：解析结果经 [`IpHealth`] 过滤排序，返回全部候选地址，
+/// 交给连接层在失败时自动回退到下一个 IP。
 pub struct TrackingResolver {
     health: Arc<IpHealth>,
 }
@@ -168,14 +180,15 @@ impl Resolve for TrackingResolver {
                     v
                 }
             };
-            let Some(ip) = health.pick(&host, ips) else {
+            let picked = health.pick(&host, ips);
+            if picked.is_empty() {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     format!("{host} 无可用的解析地址"),
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
-            };
-            let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+            }
+            let addrs: Addrs = Box::new(picked.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)
         })
     }
@@ -190,30 +203,52 @@ mod tests {
     }
 
     #[test]
-    fn skips_dead_ip_and_keeps_rest_of_host_usable() {
+    fn returns_all_ips_in_cursor_rotation_order() {
         let h = IpHealth::new();
         let a = ip("1.1.1.1");
         let b = ip("2.2.2.2");
-        assert_eq!(h.pick("cdn.example", vec![a, b]), Some(a));
-        // 归因到刚才返回的 IP 并拉黑
-        assert!(h.mark_failure("cdn.example"));
-        assert_eq!(h.dead_count("cdn.example"), 1);
-        // 同一域名仍可用另一个 IP —— 这正是按 IP 拉黑的意义
-        assert_eq!(h.pick("cdn.example", vec![a, b]), Some(b));
+        let c = ip("3.3.3.3");
+        assert_eq!(h.pick("h", vec![a, b, c]), vec![a, b, c]);
+        assert_eq!(h.pick("h", vec![a, b, c]), vec![b, c, a]);
+        assert_eq!(h.pick("h", vec![a, b, c]), vec![c, a, b]);
     }
 
     #[test]
-    fn success_clears_dead_ip() {
+    fn blacklisted_ips_are_ordered_after_live_ones() {
         let h = IpHealth::new();
         let a = ip("1.1.1.1");
         let b = ip("2.2.2.2");
-        h.pick("h", vec![a, b]);
-        h.mark_failure("h");
+        // 单候选时失败可精确拉黑 a
+        assert_eq!(h.pick("h", vec![a]), vec![a]);
+        assert!(h.mark_failure("h"));
+        assert_eq!(h.dead_count("h"), 1);
+        // 多候选时 a 排后，存活 b 在前
+        assert_eq!(h.pick("h", vec![a, b]), vec![b, a]);
+        assert_eq!(h.dead_count("h"), 1);
+    }
+
+    #[test]
+    fn multi_candidate_failure_does_not_blindly_blacklist() {
+        let h = IpHealth::new();
+        let a = ip("1.1.1.1");
+        let b = ip("2.2.2.2");
+        assert_eq!(h.pick("h", vec![a, b]), vec![a, b]);
+        assert!(
+            !h.mark_failure("h"),
+            "多候选失败无法归因到单个 IP，不应返回已按 IP 处理"
+        );
+        assert_eq!(h.dead_count("h"), 0);
+    }
+
+    #[test]
+    fn only_single_candidate_failure_blacklists_ip() {
+        let h = IpHealth::new();
+        let a = ip("1.1.1.1");
+        h.pick("h", vec![a]);
+        assert!(h.mark_failure("h"));
         assert_eq!(h.dead_count("h"), 1);
         h.mark_ok("h", a);
         assert_eq!(h.dead_count("h"), 0);
-        // 游标会轮转，这里只断言「仍有可用地址」；黑名单已清空由上一行覆盖。
-        assert!(h.pick("h", vec![a, b]).is_some());
     }
 
     #[test]
@@ -221,13 +256,14 @@ mod tests {
         let h = IpHealth::new();
         let a = ip("1.1.1.1");
         let b = ip("2.2.2.2");
-        h.pick("h", vec![a, b]);
-        h.mark_failure("h");
-        h.pick("h", vec![a, b]);
-        h.mark_failure("h");
+        h.pick("h", vec![a]);
+        assert!(h.mark_failure("h"));
+        h.pick("h", vec![b]);
+        assert!(h.mark_failure("h"));
         assert_eq!(h.dead_count("h"), 2);
-        // 全黑 → 清空并重新给一个地址，不返回「域名不可用」
-        assert!(h.pick("h", vec![a, b]).is_some());
+        // 全黑 → 清空并返回全部候选，不返回「域名不可用」
+        let picked = h.pick("h", vec![a, b]);
+        assert_eq!(picked.len(), 2);
         assert_eq!(h.dead_count("h"), 0);
     }
 
@@ -238,20 +274,5 @@ mod tests {
             !h.mark_failure("never-resolved"),
             "没有解析记录时不应归因到 IP"
         );
-    }
-
-    #[test]
-    fn cursor_rotates_so_repeated_failures_try_other_ips() {
-        let h = IpHealth::new();
-        let a = ip("1.1.1.1");
-        let b = ip("2.2.2.2");
-        let c = ip("3.3.3.3");
-        let first = h.pick("h", vec![a, b, c]).unwrap();
-        h.mark_failure("h");
-        let second = h.pick("h", vec![a, b, c]).unwrap();
-        h.mark_failure("h");
-        let third = h.pick("h", vec![a, b, c]).unwrap();
-        assert_ne!(first, second);
-        assert_ne!(second, third);
     }
 }
