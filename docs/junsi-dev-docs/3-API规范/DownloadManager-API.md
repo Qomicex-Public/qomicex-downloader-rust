@@ -60,11 +60,21 @@ async fn main() {
 | `segment_rounds` | 3 | 单段完整重试轮数 |
 | `watchdog_slow_factor` | 0.3 | 兼容字段，已由 `watchdog_rebuild_ratio` 取代 |
 | `watchdog_slow_samples` | 5 | 兼容字段，已由 `watchdog_rebuild_slow_duration` 取代 |
-| `split_sample_interval` | 2s | 动态拆分检查周期 |
+| `split_sample_interval` | 3s | 动态拆分检查周期 |
 | `progress_throttle` | 150ms | 任务级进度事件节流 |
 | `global_progress_interval` | 250ms | 全局进度聚合周期 |
 | `enable_http3` | `false` | 启用 HTTP/3 优先连接（需编译期 `--features http3` + `--cfg reqwest_unstable`）；运行时连接类失败自动回退 HTTP/2 |
 | `http3_fallback` | `true` | 是否允许 HTTP/3 连接失败时回退 HTTP/2。`false` = 强制只走 HTTP/3，连接失败直接报错（不降级）。仅在 `enable_http3` 且编译期启用 `http3` feature 时生效 |
+| `http1_parallel` | `false` | 强制所有请求走 HTTP/1.1 并行连接 |
+| `h1_parallel_hosts` | `[]` | 按来源走 H1 的主机/子域列表，按请求落地主机动态匹配 |
+| `h1_segment_policy` | `None` | 覆盖 H1 主机的分段策略；None 使用 1MB/2MB/512KB 默认值 |
+
+### `SegmentPolicy`
+`split_threshold` / `segment_size` / `min_split_remaining`：普通主机默认 10MB/8MB/2MB，
+H1 主机默认 1MB/2MB/512KB；任务级 `with_segment_size` 仍覆盖段大小。
+
+`DownloadOptions::host_needs_h1(host)` 判断主机是否命中 H1 列表或强制 H1；
+`DownloadOptions::segment_policy_for_host(host)` 解析对应分段策略。
 
 ### `DownloadTask`（builder）
 ```rust
@@ -164,3 +174,12 @@ DownloadTask::new(url, dest)
 ## 错误（`DownloadError`）
 
 `Http` / `HttpStatus{status,url}` / `Io` / `TaskNotFound` / `Cancelled` / `Incomplete{expected,actual}` / `ChecksumMismatch{expected,actual}` / `Exhausted` / `Other`
+
+### 2026-12-20 更新：H1 动态路由与分段续传
+
+- 流式请求按当前 URL 动态选 H1/H2/H3；重定向落地到 H1 主机时学习源主机并最多重发一次。
+- 流式重试在总长已知、Range 可用且 `.part` 有效时携带 Range 续传（206 追加 / 200 清零重写 / 416 重启）。
+- 全局段许可改为任务内公平等待；重试退避与 L1 冷却期间释放许可。
+- DNS 解析返回全部候选地址，仅单候选失败时按 IP 拉黑。
+- 动态拆分日志带任务 id，拆分间隔冷却至少一个采样周期；默认采样周期调为 3s。
+- 已知大小且 Range 探测缓存可用时可跳过嗅探 GET 直接分片。
