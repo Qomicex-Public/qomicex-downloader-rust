@@ -61,6 +61,33 @@ pub enum DownloadEvent {
     Log { level: LogLevel, message: String },
 }
 
+/// 单任务的分片策略：按主机类型解析后存入 RunContext，一次任务内保持一致。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentPolicy {
+    pub split_threshold: u64,
+    pub segment_size: u64,
+    pub min_split_remaining: u64,
+}
+
+impl Default for SegmentPolicy {
+    fn default() -> Self {
+        Self {
+            split_threshold: 10 * 1024 * 1024,
+            segment_size: 8 * 1024 * 1024,
+            min_split_remaining: 2 * 1024 * 1024,
+        }
+    }
+}
+
+/// H1 并行主机（按连接限速 CDN）更积极分段：中等文件也能多连接并行。
+pub fn h1_segment_policy() -> SegmentPolicy {
+    SegmentPolicy {
+        split_threshold: 1024 * 1024,
+        segment_size: 2 * 1024 * 1024,
+        min_split_remaining: 512 * 1024,
+    }
+}
+
 /// 全局默认配置，由 `DownloadManager::new` 传入。
 #[derive(Clone, Debug)]
 pub struct DownloadOptions {
@@ -158,6 +185,51 @@ pub struct DownloadOptions {
     /// BMCLAPI/CurseForge 等）在多路复用下的速度。空列表 = 全部走 HTTP/2（除非
     /// [`http1_parallel`] 强制开启）。主机匹配：精确或子域（如 `cdn.modrinth.com`）。
     pub h1_parallel_hosts: Vec<String>,
+    /// 覆盖 H1 主机的分段策略；None 用 [`h1_segment_policy`] 默认值。
+    pub h1_segment_policy: Option<SegmentPolicy>,
+}
+
+impl DownloadOptions {
+    /// 按主机类型解析本任务有效的分段策略。
+    pub fn segment_policy_for_host(&self, host: &str) -> SegmentPolicy {
+        if self.host_needs_h1(host) {
+            self.h1_segment_policy.unwrap_or_else(h1_segment_policy)
+        } else {
+            SegmentPolicy {
+                split_threshold: self.split_threshold,
+                segment_size: self.segment_size,
+                min_split_remaining: SegmentPolicy::default().min_split_remaining,
+            }
+        }
+    }
+
+    /// 该主机是否需要强制走 HTTP/1.1 并行连接（精确或子域匹配，忽略端口）。
+    pub fn host_needs_h1(&self, host: &str) -> bool {
+        if self.http1_parallel {
+            return true;
+        }
+        let host = normalize_host(host);
+        self.h1_parallel_hosts.iter().any(|entry| {
+            let entry = normalize_host(entry);
+            if entry.is_empty() {
+                return false;
+            }
+            host == entry || host.ends_with(&format!(".{entry}"))
+        })
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    if host.starts_with('[') {
+        return host;
+    }
+    match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            h.to_string()
+        }
+        _ => host,
+    }
 }
 
 impl Default for DownloadOptions {
@@ -186,7 +258,7 @@ impl Default for DownloadOptions {
             watchdog_rebuild_cooldown: Duration::from_secs(2),
             watchdog_end_stage_factor: 2,
             segment_rounds: 3,
-            split_sample_interval: Duration::from_secs(2),
+            split_sample_interval: Duration::from_secs(3),
             progress_throttle: Duration::from_millis(150),
             global_progress_interval: Duration::from_millis(250),
             enable_http3: false,
@@ -196,6 +268,7 @@ impl Default for DownloadOptions {
             ignore_ssl_certs: false,
             http1_parallel: false,
             h1_parallel_hosts: Vec::new(),
+            h1_segment_policy: None,
             ip_level_blocking: true,
         }
     }

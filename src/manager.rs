@@ -69,6 +69,11 @@ struct Inner {
     /// 已知在拉黑期内的宿主（host → 发现时刻）。任务启动时把它们的镜像排到最后，
     /// 避免同一批文件里每个都去撞同一个挂掉的源。
     host_dead: Arc<StdMutex<HashMap<String, Instant>>>,
+    /// 学习到的重定向源主机（首次经 H2/H3 命中 H1 落地主机后写入，跨任务共享）：
+    /// 后续同源任务直接走 H1，不再多打一次请求。
+    learned_h1_hosts: Arc<StdMutex<HashSet<String>>>,
+    /// 源主机 → 重定向落地 origin（同路径重定向；跨任务共享，供跳过嗅探复用）。
+    resolved_origins: Arc<StdMutex<HashMap<String, String>>>,
     /// IP 级健康表 + 自定义解析器；代理生效时为 None（对端是代理，归因失真）。
     ip_health: Option<Arc<IpHealth>>,
     /// 正在写入的目标路径（规范化后）。同一 dest 的并发任务会互相覆盖同一个
@@ -113,6 +118,8 @@ impl DownloadManager {
             dispatch: Arc::new(Notify::new()),
             host_probe: Arc::new(StdRwLock::new(HashMap::new())),
             host_dead: Arc::new(StdMutex::new(HashMap::new())),
+            learned_h1_hosts: Arc::new(StdMutex::new(HashSet::new())),
+            resolved_origins: Arc::new(StdMutex::new(HashMap::new())),
             ip_health,
             dest_locks: Arc::new(StdMutex::new(HashSet::new())),
             aggregator: StdMutex::new(None),
@@ -440,17 +447,6 @@ fn build_clients(
     (h2, h1, None)
 }
 
-/// 判断某条 URL 是否应按来源强制走 HTTP/1.1 并行连接（限速 CDN）。
-fn host_needs_h1(host: &str, options: &DownloadOptions) -> bool {
-    if options.http1_parallel {
-        return true;
-    }
-    options
-        .h1_parallel_hosts
-        .iter()
-        .any(|e| host == e || host.ends_with(&format!(".{e}")))
-}
-
 /// 环境变量里是否配置了代理。reqwest 默认会读取这些变量且系统代理同样生效，
 /// 此时连接对端是代理，IP 级归因无意义。
 fn env_proxy_configured() -> bool {
@@ -615,9 +611,17 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
     }
 
     // 按来源路由传输协议：限速 CDN（Modrinth 等）走 HTTP/1.1 并行，其余走 HTTP/2/3。
-    let host = crate::engine::host_of(&urls[0]);
-    let use_h1 = host_needs_h1(&host, &inner.options);
-    if use_h1 {
+    // 日志展示整批候选 URL 的有效策略，实际每个请求由 RunContext::client_for 按
+    // 当前 URL（含镜像轮换与重定向学习结果）动态选择。
+    let any_h1 = {
+        let learned = inner.learned_h1_hosts.lock().unwrap();
+        urls.iter().any(|u| {
+            let host = crate::engine::host_of(u);
+            inner.options.host_needs_h1(&host) || learned.contains(&host)
+        })
+    };
+    if any_h1 {
+        let host = crate::engine::host_of(&urls[0]);
         let _ = inner.events.send(DownloadEvent::Log {
             level: LogLevel::Info,
             message: format!("按来源使用 HTTP/1.1 并行连接: {host}"),
@@ -628,6 +632,11 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
         .task
         .max_segments
         .unwrap_or(inner.options.max_segments);
+    let primary_host = crate::engine::host_of(&urls[0]);
+    let mut segment_policy = inner.options.segment_policy_for_host(&primary_host);
+    if let Some(size) = entry.task.segment_size {
+        segment_policy.segment_size = size;
+    }
     let _ = inner.events.send(DownloadEvent::Log {
         level: LogLevel::Info,
         message: format!(
@@ -637,7 +646,7 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
             entry.task.expected_size,
             entry.task.mirror_urls.len(),
             max_segments,
-            use_h1,
+            any_h1,
         ),
     });
 
@@ -649,16 +658,18 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
         urls: StdMutex::new(urls),
         resolved_url: StdMutex::new(None),
         options: inner.options.clone(),
+        segment_policy,
         stats: entry.stats.clone(),
         h2: inner.h2.clone(),
         h1: inner.h1.clone(),
         h3: inner.h3.clone(),
-        use_h1: AtomicBool::new(use_h1),
         segment_sem: inner.segment_sem.clone(),
         limiter: inner.limiter.clone(),
-        use_h3: AtomicBool::new(inner.h3.is_some() && !use_h1),
+        use_h3: AtomicBool::new(inner.h3.is_some()),
         host_probe: inner.host_probe.clone(),
         dead_hosts: inner.host_dead.clone(),
+        learned_h1_hosts: inner.learned_h1_hosts.clone(),
+        resolved_origins: inner.resolved_origins.clone(),
         ip_health: inner.ip_health.clone(),
         ranged_attempted: AtomicBool::new(false),
         recent_errors: StdMutex::new(std::collections::VecDeque::new()),
@@ -748,27 +759,61 @@ mod tests {
     fn host_routing_defaults_to_h2_except_listed_cdns() {
         // 默认：未强制 h1、未配置限速源 → 全部走 HTTP/2
         let d = DownloadOptions::default();
-        assert!(!host_needs_h1("cdn.modrinth.com", &d));
-        assert!(!host_needs_h1("libraries.minecraft.net", &d));
+        assert!(!d.host_needs_h1("cdn.modrinth.com"));
+        assert!(!d.host_needs_h1("libraries.minecraft.net"));
 
         // 按来源自动路由：仅命中 h1_parallel_hosts 的（含子域）走 H1，其余走 H2
         let d = DownloadOptions {
-            h1_parallel_hosts: vec!["cdn.modrinth.com".to_string()],
+            h1_parallel_hosts: vec![
+                "cdn.modrinth.com".to_string(),
+                "cdn-alt.modrinth.com".to_string(),
+                "mod.mcimirror.top".to_string(),
+            ],
             ..Default::default()
         };
-        assert!(host_needs_h1("cdn.modrinth.com", &d), "精确命中");
-        assert!(host_needs_h1("files.cdn.modrinth.com", &d), "子域命中");
+        assert!(d.host_needs_h1("cdn.modrinth.com"), "精确命中");
+        assert!(d.host_needs_h1("cdn-alt.modrinth.com"), "官方备用落地域名");
+        assert!(d.host_needs_h1("mod.mcimirror.top"), "MCIM 镜像");
+        assert!(d.host_needs_h1("files.cdn.modrinth.com"), "子域命中");
+        assert!(d.host_needs_h1("CDN.MODRINTH.COM"), "大小写不敏感");
+        assert!(!d.host_needs_h1("127.0.0.1:8080"), "端口不影响匹配判定");
         assert!(
-            !host_needs_h1("libraries.minecraft.net", &d),
+            !d.host_needs_h1("libraries.minecraft.net"),
             "非限速源保持 H2"
         );
-        assert!(!host_needs_h1("edge.forgecdn.net", &d), "未列出主机保持 H2");
+        assert!(!d.host_needs_h1("edge.forgecdn.net"), "未列出主机保持 H2");
 
         // 强制 h1：所有主机都走 H1
         let d = DownloadOptions {
             http1_parallel: true,
             ..Default::default()
         };
-        assert!(host_needs_h1("libraries.minecraft.net", &d));
+        assert!(d.host_needs_h1("libraries.minecraft.net"));
+    }
+
+    #[test]
+    fn h1_hosts_use_smaller_segment_policy_with_optional_override() {
+        let d = DownloadOptions {
+            h1_parallel_hosts: vec!["cdn.modrinth.com".to_string()],
+            ..Default::default()
+        };
+        let h1 = d.segment_policy_for_host("cdn.modrinth.com");
+        assert_eq!(h1.split_threshold, 1024 * 1024);
+        assert_eq!(h1.segment_size, 2 * 1024 * 1024);
+        assert_eq!(h1.min_split_remaining, 512 * 1024);
+        let other = d.segment_policy_for_host("libraries.minecraft.net");
+        assert_eq!(other, crate::task::SegmentPolicy::default());
+
+        let custom = crate::task::SegmentPolicy {
+            split_threshold: 1234,
+            segment_size: 5678,
+            min_split_remaining: 90,
+        };
+        let d = DownloadOptions {
+            h1_parallel_hosts: vec!["cdn.modrinth.com".to_string()],
+            h1_segment_policy: Some(custom),
+            ..Default::default()
+        };
+        assert_eq!(d.segment_policy_for_host("cdn.modrinth.com"), custom);
     }
 }

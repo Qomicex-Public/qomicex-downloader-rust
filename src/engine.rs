@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Qomicex Launcher Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -12,13 +12,14 @@ use rand::Rng;
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::broadcast::Sender;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::DownloadError;
 use crate::segment::{build_segments, Segment};
-use crate::task::{DownloadEvent, DownloadOptions, LogLevel};
+use crate::task::{DownloadEvent, DownloadOptions, LogLevel, SegmentPolicy};
 
 /// 运行期统计（manager 聚合全局进度时读取）。
 pub(crate) struct DownloadStats {
@@ -49,6 +50,8 @@ pub(crate) struct RunContext {
     /// 所以这里把探测解析到的 URL 记下来，真正传输时用它。
     pub resolved_url: StdMutex<Option<String>>,
     pub options: Arc<DownloadOptions>,
+    /// 本任务按主 URL 主机解析并缓存的分片策略（换源后仍沿用，避免中途策略漂移）。
+    pub segment_policy: SegmentPolicy,
     pub stats: Arc<DownloadStats>,
     /// HTTP/2 客户端（始终可用，回退目标）。
     pub h2: reqwest::Client,
@@ -57,8 +60,6 @@ pub(crate) struct RunContext {
     pub h1: reqwest::Client,
     /// HTTP/3 客户端（仅在编译期 feature + 运行时开关同时启用时存在）。
     pub h3: Option<reqwest::Client>,
-    /// 当前是否使用 HTTP/1.1 并行（本任务已按来源路由定案，不动态翻转）。
-    pub use_h1: AtomicBool,
     /// 当前是否使用 HTTP/3 优先。开启后在首个连接类失败时原子翻转为 false 回退 HTTP/2。
     pub use_h3: AtomicBool,
     /// 按 (scheme, host, port) 缓存「是否支持 Range」，带 TTL 与连续失败计数。
@@ -68,6 +69,10 @@ pub(crate) struct RunContext {
     /// 一个字节都没给出来，后续文件直接把它排到最后，不必每个文件都再等一轮
     /// 看门狗。TTL 到期自动恢复尝试，避免源只是短暂抖动就被永久拉黑。
     pub dead_hosts: Arc<StdMutex<HashMap<String, Instant>>>,
+    /// 重定向学习到的需走 H1 的源主机（跨任务共享）。
+    pub learned_h1_hosts: Arc<StdMutex<HashSet<String>>>,
+    /// 源主机 → 重定向落地 origin（仅路径未变的同路径重定向；跨任务共享）。
+    pub resolved_origins: Arc<StdMutex<HashMap<String, String>>>,
     /// IP 级健康表（下载器内部实现，启动器不感知）。代理生效时为 None，
     /// 此时只保留域名级拉黑。
     pub ip_health: Option<Arc<crate::dns::IpHealth>>,
@@ -321,9 +326,70 @@ impl RunContext {
         self.use_h3.load(Ordering::Relaxed) && self.h3.is_some()
     }
 
-    /// 获取当前应使用的 client 引用（不触发回退判断）。
-    fn client(&self) -> &reqwest::Client {
-        if self.use_h1.load(Ordering::Relaxed) {
+    /// 该 URL 是否应走 HTTP/1.1 并行（配置主机列表或重定向学习结果）。
+    pub(crate) fn uses_h1_for(&self, url: &str) -> bool {
+        let host = host_of(url);
+        self.options.host_needs_h1(&host) || self.learned_h1_hosts.lock().unwrap().contains(&host)
+    }
+
+    /// 记录重定向源主机：后续同源任务直接走 H1。
+    fn learn_h1_redirect(&self, host: &str) {
+        self.learned_h1_hosts
+            .lock()
+            .unwrap()
+            .insert(host.to_ascii_lowercase());
+    }
+
+    /// 记录源主机重定向到的落地 origin（仅当路径与查询串未变化，可安全拼接复用）。
+    fn record_resolved_origin(&self, source_url: &str, landed_url: &str) {
+        let (Ok(src), Ok(landed)) = (
+            reqwest::Url::parse(source_url),
+            reqwest::Url::parse(landed_url),
+        ) else {
+            return;
+        };
+        if src.origin() == landed.origin()
+            || src.path() != landed.path()
+            || src.query() != landed.query()
+        {
+            return;
+        }
+        let origin = landed.origin().ascii_serialization();
+        if origin == "null" {
+            return;
+        }
+        self.resolved_origins
+            .lock()
+            .unwrap()
+            .insert(host_of(source_url), origin);
+    }
+
+    /// 已知大小且 Range 缓存可用的主机：返回可直接发 Range 的 URL。
+    /// H1 白名单主机直接用原 URL；其他主机需有同路径重定向落地 origin 缓存。
+    fn cached_ranged_url(&self) -> Option<String> {
+        let current = self.current_url();
+        if self.cached_range_ok(&current) != Some(true) {
+            return None;
+        }
+        let host = host_of(&current);
+        if self.options.host_needs_h1(&host)
+            || self.learned_h1_hosts.lock().unwrap().contains(&host)
+        {
+            return Some(current);
+        }
+        let origin = self.resolved_origins.lock().unwrap().get(&host).cloned()?;
+        let parsed = reqwest::Url::parse(&current).ok()?;
+        let mut target = format!("{origin}{}", parsed.path());
+        if let Some(q) = parsed.query() {
+            target.push('?');
+            target.push_str(q);
+        }
+        Some(target)
+    }
+
+    /// 按当前请求 URL 动态选择 client（H1 优先于 H3/H2）。
+    fn client_for(&self, url: &str) -> &reqwest::Client {
+        if self.uses_h1_for(url) {
             return &self.h1;
         }
         if self.h3_active() {
@@ -331,6 +397,10 @@ impl RunContext {
         } else {
             &self.h2
         }
+    }
+
+    fn h3_active_for(&self, url: &str) -> bool {
+        !self.uses_h1_for(url) && self.h3_active()
     }
 }
 
@@ -340,14 +410,15 @@ impl RunContext {
 /// `build` 负责基于传入的 client 构造完整的 RequestBuilder。
 async fn send_with_fallback<F, Fut>(
     ctx: &Arc<RunContext>,
+    url: &str,
     build: F,
 ) -> Result<reqwest::Response, reqwest::Error>
 where
     F: Fn(&reqwest::Client) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
 {
-    let was_h3 = ctx.h3_active();
-    match build(ctx.client()).await {
+    let was_h3 = ctx.h3_active_for(url);
+    match build(ctx.client_for(url)).await {
         Ok(resp) => Ok(resp),
         Err(e) if was_h3 && e.is_connect() && ctx.options.http3_fallback => {
             // HTTP/3 不可达 → 持久回退 HTTP/2 并重试一次
@@ -478,6 +549,22 @@ impl Engine {
         // 旧实现每个文件固定「HEAD + GET」两个请求（实测每文件请求数 = 2.00），
         // 小文件批量下载时等于把请求数翻倍；这里把判定合并进下载请求本身，
         // 文件不需要知道大小也能直接开始收字节。
+        //
+        // 已知大小且同主机已确认支持 Range（H1 主机或同路径重定向落地 origin
+        // 已缓存）时直接分片，跳过这次会被丢弃的嗅探 GET。
+        if let Some(size) = ctx.task.expected_size {
+            if size > ctx.segment_policy.split_threshold {
+                if let Some(target) = ctx.cached_ranged_url() {
+                    ctx.log_task(
+                        LogLevel::Info,
+                        format!("已知大小且 Range 可用，跳过分片嗅探 GET: {target}"),
+                    );
+                    ctx.set_resolved_url(&target);
+                    ctx.ranged_attempted.store(true, Ordering::Relaxed);
+                    return self.run_ranged(ctx, &part, size).await;
+                }
+            }
+        }
         match self.run_streamed(ctx, &part).await {
             Err(DownloadError::NeedsRanged(total)) => {
                 // 已经看过响应头（含重定向落地地址），放弃这段流、改走分片。
@@ -501,12 +588,13 @@ impl Engine {
     ) -> Result<(), DownloadError> {
         // 写盘前预检可用空间（issue #9）：不足时立即失败，避免下到一半才发现。
         ensure_disk_space(part, total)?;
+        let policy = ctx.segment_policy;
         let opts = &ctx.options;
         let mut segments: HashMap<u32, Segment> = build_segments(
             total,
-            opts.segment_size,
+            policy.segment_size,
             opts.max_segments,
-            opts.split_threshold,
+            policy.split_threshold,
         )
         .into_iter()
         .map(|s| (s.index, s))
@@ -587,6 +675,7 @@ impl Engine {
         let mut split_enabled = true;
         let mut split_baseline: Option<f64> = None;
         let mut split_stalls: u32 = 0;
+        let mut last_split_at: Option<Instant> = None;
         let mut smooth_speed = 0.0f64;
         let mut last_sample = (Instant::now(), ctx.stats.downloaded.load(Ordering::Relaxed));
         loop {
@@ -609,17 +698,11 @@ impl Engine {
                     if seg_handles.len() >= max_segments {
                         break;
                     }
-                    // 全局段许可：拿不到就本轮不启动，等下轮（段结束释放 permit）。
-                    let Ok(permit) = ctx.segment_sem.clone().try_acquire_owned() else {
-                        break;
-                    };
+                    // 段任务内部才等待全局段许可（tokio Semaphore 公平 FIFO）：
+                    // 外层只限制本任务排队段数，避免先到任务把许可抢空造成饥饿。
                     let idx = seg.index;
-                    ctx.stats.active_segments.fetch_add(1, Ordering::Relaxed);
                     let ctx_task = ctx.clone();
-                    let ah = set.spawn(async move {
-                        let _permit = permit;
-                        run_segment(ctx_task, seg).await
-                    });
+                    let ah = set.spawn(async move { run_segment(ctx_task, seg).await });
                     seg_handles.insert(idx, ah);
                 }
             }
@@ -646,6 +729,25 @@ impl Engine {
                     terminal_error = Some(reasons.join("; "));
                     break;
                 }
+                // 所有未完成段都在等待重试冷却：精确睡到最近一个 retry_at，
+                // 不再固定 200ms 空轮询。
+                let next_retry = segments
+                    .values()
+                    .filter(|s| {
+                        !s.finished()
+                            && !terminal_failures.contains_key(&s.index)
+                            && !seg_handles.contains_key(&s.index)
+                    })
+                    .filter_map(|s| retry_at.get(&s.index).copied())
+                    .min();
+                let wait = async {
+                    match next_retry {
+                        Some(at) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                        }
+                        None => sleep(Duration::from_millis(50)).await,
+                    }
+                };
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => {
                         reporter.abort();
@@ -653,7 +755,7 @@ impl Engine {
                         part_meta.save(&meta_path).await.ok();
                         return Err(DownloadError::Cancelled);
                     }
-                    _ = sleep(Duration::from_millis(200)) => {}
+                    _ = wait => {}
                 }
                 continue;
             }
@@ -671,7 +773,6 @@ impl Engine {
                 out = set.join_next() => {
                     match out {
                         Some(Ok((idx, result))) => {
-                            ctx.stats.active_segments.fetch_sub(1, Ordering::Relaxed);
                             seg_handles.remove(&idx);
                             match result {
                                 // 完成段保留：位图重算需要所有段的水位（删掉会让已完成
@@ -728,7 +829,6 @@ impl Engine {
                             }
                         }
                         Some(Err(je)) => {
-                            ctx.stats.active_segments.fetch_sub(1, Ordering::Relaxed);
                             if je.is_cancelled() {
                                 continue; // 被动态拆分 abort，忽略
                             }
@@ -779,10 +879,13 @@ impl Engine {
                     if split_enabled
                         && seg_handles.len() < max_segments
                         && ctx.segment_sem.available_permits() > 0
+                        && last_split_at
+                            .is_none_or(|at| at.elapsed() >= opts.split_sample_interval)
                     {
                         let before = seg_handles.len();
                         try_split(ctx, &mut segments, &mut seg_handles, seg_counter.clone()).await;
                         if seg_handles.len() > before {
+                            last_split_at = Some(Instant::now());
                             split_baseline = Some(smooth_speed.max(1.0));
                         }
                     }
@@ -870,17 +973,39 @@ impl Engine {
             let mut url = ctx.current_url();
             let mut tried: std::collections::HashSet<String> =
                 std::collections::HashSet::from([url.clone()]);
+            let mut has_stream_attempt = false;
             loop {
                 if ctx.cancel.is_cancelled() {
                     return Err(DownloadError::Cancelled);
                 }
-                // 每次尝试前清空 .part（流式无断点续传，防止残留叠加）；
-                // 计数同步归零——.part 从头下，累计值不清会让进度超 100%
-                // 每次尝试前清空 .part 的工作交给 `try_streamed_once`——必须放在
-                // 响应头嗅探**之后**，否则 run_once 的流式嗅探会在决定走分片之前
-                // 把断点续传的 .part 删掉（会让多段续传彻底失效）。
-                ctx.stats.downloaded.store(0, Ordering::Relaxed);
-                match try_streamed_once(ctx, part, &url).await {
+                // 流式重试可续传：仅当总长已知、该主机 Range 可用、.part 已有有效
+                // 部分且小于总长时携带 Range。无续传条件才清零重下；首次嗅探不改 .part，
+                // 否则会在决定走分片之前把多段断点续传位图对应的数据删掉。
+                let part_len = tokio::fs::metadata(part)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let known_total = ctx.stats.total.load(Ordering::Relaxed);
+                let range_ok = ctx.cached_range_ok(&url) == Some(true);
+                let resume_from = if has_stream_attempt
+                    && known_total > 0
+                    && range_ok
+                    && part_len > 0
+                    && part_len < known_total
+                {
+                    ctx.stats.downloaded.store(part_len, Ordering::Relaxed);
+                    part_len
+                } else {
+                    0
+                };
+                if has_stream_attempt && resume_from == 0 {
+                    let _ = tokio::fs::remove_file(part).await;
+                    let _ = tokio::fs::remove_file(crate::part_meta::meta_path_for(part)).await;
+                    ctx.stats.downloaded.store(0, Ordering::Relaxed);
+                    ctx.stats.total.store(0, Ordering::Relaxed);
+                }
+                has_stream_attempt = true;
+                match try_streamed_once(ctx, part, &url, resume_from).await {
                     Ok(()) => {
                         return finalize_verified(
                             part,
@@ -995,6 +1120,33 @@ impl Engine {
 
 // ================= 单段执行 =================
 
+/// 段真正开始下载时才占用并发计数；Drop 覆盖完成、取消、panic 与重试释放。
+struct ActiveSegmentGuard {
+    stats: Arc<DownloadStats>,
+}
+
+impl Drop for ActiveSegmentGuard {
+    fn drop(&mut self) {
+        self.stats.active_segments.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn acquire_segment_slot(
+    ctx: &Arc<RunContext>,
+) -> Option<(OwnedSemaphorePermit, ActiveSegmentGuard)> {
+    let permit = tokio::select! {
+        _ = ctx.cancel.cancelled() => return None,
+        p = ctx.segment_sem.clone().acquire_owned() => p.ok()?,
+    };
+    ctx.stats.active_segments.fetch_add(1, Ordering::Relaxed);
+    Some((
+        permit,
+        ActiveSegmentGuard {
+            stats: ctx.stats.clone(),
+        },
+    ))
+}
+
 async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
     let idx = seg.index;
     let max_retries = ctx.task.max_retries.unwrap_or(ctx.options.max_retries);
@@ -1005,6 +1157,16 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
     // L1 软重启预算：与 max_retries 完全独立，超限后不再杀段，只保留 idle 超时。
     let mut rebuilds: u32 = 0;
     let mut allow_rebuild = true;
+    let mut slot = match acquire_segment_slot(&ctx).await {
+        Some(s) => s,
+        None if ctx.cancel.is_cancelled() => return (idx, Err(SegFailure::Cancelled)),
+        None => {
+            return (
+                idx,
+                Err(SegFailure::Exhausted("全局段许可已关闭".to_string())),
+            )
+        }
+    };
     loop {
         if ctx.cancel.is_cancelled() {
             return (idx, Err(SegFailure::Cancelled));
@@ -1034,11 +1196,23 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
                     ),
                 );
                 // 冷却后重开连接；已写字节保留，从当前 offset 续传。
+                // 退避期间释放全局段许可，避免占着连接名额空睡拖慢其他任务。
                 let cooldown = ctx.options.watchdog_rebuild_cooldown;
+                drop(slot);
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return (idx, Err(SegFailure::Cancelled)),
                     _ = sleep(cooldown) => {}
                 }
+                slot = match acquire_segment_slot(&ctx).await {
+                    Some(s) => s,
+                    None if ctx.cancel.is_cancelled() => return (idx, Err(SegFailure::Cancelled)),
+                    None => {
+                        return (
+                            idx,
+                            Err(SegFailure::Exhausted("全局段许可已关闭".to_string())),
+                        )
+                    }
+                };
                 continue;
             }
             Err(SegError::Fatal(reason)) => {
@@ -1119,10 +1293,21 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
                     LogLevel::Warn,
                     format!("段 {idx} 第 {attempt} 次重试（{reason}）"),
                 );
+                drop(slot);
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return (idx, Err(SegFailure::Cancelled)),
                     _ = sleep(delay) => {}
                 }
+                slot = match acquire_segment_slot(&ctx).await {
+                    Some(s) => s,
+                    None if ctx.cancel.is_cancelled() => return (idx, Err(SegFailure::Cancelled)),
+                    None => {
+                        return (
+                            idx,
+                            Err(SegFailure::Exhausted("全局段许可已关闭".to_string())),
+                        )
+                    }
+                };
             }
         }
     }
@@ -1397,7 +1582,7 @@ async fn try_segment_once(
                     // 否则全局许可饱和/等待队列会让大文件提前被判定为末端。
                     let end_stage = remaining
                         < ctx
-                            .options
+                            .segment_policy
                             .segment_size
                             .saturating_mul(ctx.options.watchdog_end_stage_factor);
                     if attempt_started.elapsed() >= ctx.options.watchdog_rebuild_min_runtime
@@ -1426,35 +1611,142 @@ async fn try_segment_once(
 
 // ================= 流式单次尝试 =================
 
+async fn send_streamed_request(
+    ctx: &Arc<RunContext>,
+    url: &str,
+    range: Option<&str>,
+) -> Result<reqwest::Response, DownloadError> {
+    let mut retried_h1 = false;
+    loop {
+        // 超时语义与分段路径一致：仅保护「等待响应头」（TTFB），body 不限总时长、
+        // 由看门狗 idle_timeout 检测断流——total timeout 会让慢源上的大文件永远
+        // 无法在 60s 内传完，被反复杀掉重下。
+        let sent = match tokio::time::timeout(
+            ctx.options.timeout,
+            send_with_fallback(ctx, url, |client| {
+                let mut req = client.get(url).headers(ctx.headers.clone());
+                if let Some(range) = range {
+                    req = req.header(reqwest::header::RANGE, range);
+                }
+                req.send()
+            }),
+        )
+        .await
+        {
+            Ok(r) => r.map_err(|e| DownloadError::HttpContext {
+                context: format!("等待响应头 {url}"),
+                source: e,
+            })?,
+            Err(_) => {
+                return Err(DownloadError::Exhausted(format!(
+                    "等待响应头超时 {}s（{url}）",
+                    ctx.options.timeout.as_secs()
+                )));
+            }
+        };
+        // 源站重定向到已知 H1 落地主机：丢弃本次响应头（尚未读 body），学习该源
+        // 并用 H1 重发一次。每任务最多一次；学习后后续任务直接走 H1。
+        let landed = sent.url().clone();
+        if !retried_h1 && !ctx.uses_h1_for(url) && ctx.uses_h1_for(landed.as_str()) {
+            let source_host = host_of(url);
+            ctx.learn_h1_redirect(&source_host);
+            ctx.log_task(
+                LogLevel::Info,
+                format!(
+                    "重定向落地 H1 主机 {}，源 {} 改走 HTTP/1.1 并行",
+                    host_of(landed.as_str()),
+                    source_host
+                ),
+            );
+            retried_h1 = true;
+            continue;
+        }
+        return Ok(sent);
+    }
+}
+
 async fn try_streamed_once(
     ctx: &Arc<RunContext>,
     part: &Path,
     url: &str,
+    initial_resume_from: u64,
 ) -> Result<(), DownloadError> {
-    // 超时语义与分段路径一致：仅保护「等待响应头」（TTFB），body 不限总时长、
-    // 由看门狗 idle_timeout 检测断流——total timeout 会让慢源上的大文件永远
-    // 无法在 60s 内传完，被反复杀掉重下。
-    let resp = match tokio::time::timeout(
-        ctx.options.timeout,
-        send_with_fallback(ctx, |client| {
-            client.get(url).headers(ctx.headers.clone()).send()
-        }),
-    )
-    .await
-    {
-        Ok(r) => r.map_err(|e| DownloadError::HttpContext {
-            context: format!("等待响应头 {url}"),
-            source: e,
-        })?,
-        Err(_) => {
-            return Err(DownloadError::Exhausted(format!(
-                "等待响应头超时 {}s（{url}）",
-                ctx.options.timeout.as_secs()
-            )));
+    let mut resume_from = initial_resume_from;
+    let mut retried_restart = false;
+    let (resp, append, total_header, request_url) = loop {
+        let request_url = if resume_from > 0 {
+            ctx.current_url()
+        } else {
+            url.to_string()
+        };
+        let range_header = (resume_from > 0).then(|| format!("bytes={resume_from}-"));
+        let resp = send_streamed_request(ctx, &request_url, range_header.as_deref()).await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            && resume_from > 0
+            && !retried_restart
+        {
+            ctx.log_task(
+                LogLevel::Warn,
+                format!("Range 续传返回 416，删除残留 .part 从 0 重试: {request_url}"),
+            );
+            let _ = tokio::fs::remove_file(part).await;
+            let _ = tokio::fs::remove_file(crate::part_meta::meta_path_for(part)).await;
+            ctx.stats.downloaded.store(0, Ordering::Relaxed);
+            ctx.stats.total.store(0, Ordering::Relaxed);
+            resume_from = 0;
+            retried_restart = true;
+            continue;
         }
+        let known_total = ctx.stats.total.load(Ordering::Relaxed);
+        let mut append = false;
+        let mut total_header = None;
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let parsed = parse_content_range(resp.headers());
+            let valid = match parsed {
+                Some((start, end, total)) => {
+                    let total_ok = total.is_none_or(|t| known_total == 0 || t == known_total);
+                    start == resume_from && end >= start && total_ok
+                }
+                None => false,
+            };
+            if !valid {
+                if resume_from > 0 && !retried_restart {
+                    ctx.log_task(
+                        LogLevel::Warn,
+                        format!("Range 续传响应不可信，删除 .part 从 0 重试: {request_url}"),
+                    );
+                    let _ = tokio::fs::remove_file(part).await;
+                    let _ = tokio::fs::remove_file(crate::part_meta::meta_path_for(part)).await;
+                    ctx.stats.downloaded.store(0, Ordering::Relaxed);
+                    ctx.stats.total.store(0, Ordering::Relaxed);
+                    resume_from = 0;
+                    retried_restart = true;
+                    continue;
+                }
+                return Err(DownloadError::Exhausted(format!(
+                    "Range 响应不可信（url={request_url}）"
+                )));
+            }
+            if let Some((_, _, total)) = parsed {
+                total_header = total.or_else(|| (known_total > 0).then_some(known_total));
+            }
+            if resume_from == 0 {
+                return Err(DownloadError::Exhausted(format!(
+                    "非 Range 请求收到 206 响应（url={request_url}）"
+                )));
+            }
+            append = true;
+        } else if status == reqwest::StatusCode::OK {
+            total_header = content_length(resp.headers());
+        }
+        break (resp, append, total_header, request_url);
     };
     let status = resp.status();
-    ctx.log_task(LogLevel::Debug, format!("流式响应: {status} url={url}"));
+    ctx.log_task(
+        LogLevel::Debug,
+        format!("流式响应: {status} url={request_url}"),
+    );
     if !status.is_success() {
         let code = status.as_u16();
         if code == 429 {
@@ -1470,31 +1762,37 @@ async fn try_streamed_once(
             url: url.to_string(),
         });
     }
-    ctx.note_remote(url, resp.remote_addr());
+    ctx.note_remote(&request_url, resp.remote_addr());
 
     // 用响应头完成原来 HEAD 探测承担的两件事：
     //   1. 记录跟随重定向后的真实地址（纯重定向器对带 Range 的请求会报错，
     //      分段必须用落地地址，见 `resolved_url` 字段注释）；
     //   2. 缓存该宿主是否支持 Range，供后续同主机文件复用判定。
     ctx.set_resolved_url(resp.url().as_str());
+    ctx.record_resolved_origin(url, resp.url().as_str());
     let cached_range = ctx.cached_range_ok(url);
-    let header_range_ok = accept_ranges_bytes(resp.headers());
+    let header_range_ok =
+        accept_ranges_bytes(resp.headers()) || status == reqwest::StatusCode::PARTIAL_CONTENT;
     // 只在没有既有结论时写入：`try_segment_once` 发现「谎报 Range」会把缓存翻成
     // false，若这里再按响应头写回 true，同主机每个文件都会重新撞一次分片。
     if cached_range.is_none() {
         ctx.record_range_ok(url, header_range_ok);
     }
     let range_ok = cached_range.unwrap_or(header_range_ok);
-    let total = content_length(resp.headers());
+    let total = total_header;
     if let Some(t) = total {
         ctx.stats.total.store(t, Ordering::Relaxed);
+    } else {
+        ctx.stats.total.store(0, Ordering::Relaxed);
     }
 
     // 文件够大且源支持 Range → 放弃这段流改走分片（多连接并行）。
     // 仅在本次尝试还没进入过分片时触发一次，避免与 `run_ranged` 的降级互相弹跳。
-    if range_ok
+    if status == reqwest::StatusCode::OK
+        && range_ok
+        && resume_from == 0
         && !ctx.ranged_attempted.load(Ordering::Relaxed)
-        && total.is_some_and(|t| t > ctx.options.split_threshold)
+        && total.is_some_and(|t| t > ctx.segment_policy.split_threshold)
     {
         ctx.log_task(
             LogLevel::Info,
@@ -1506,16 +1804,41 @@ async fn try_streamed_once(
         return Err(DownloadError::NeedsRanged(total.unwrap_or(0)));
     }
 
-    // 流式重试/首次真正开始写之前清空 .part（嗅探阶段已提前返回，不会走到这里）。
-    // 块位图随之失效，一并删除，避免下次误用。
-    let _ = tokio::fs::remove_file(part).await;
-    let _ = tokio::fs::remove_file(crate::part_meta::meta_path_for(part)).await;
+    if append {
+        let part_len = tokio::fs::metadata(part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if part_len != resume_from {
+            return Err(DownloadError::Incomplete {
+                expected: resume_from,
+                actual: part_len,
+            });
+        }
+        ctx.stats.downloaded.store(resume_from, Ordering::Relaxed);
+        let _ = tokio::fs::remove_file(crate::part_meta::meta_path_for(part)).await;
+    } else {
+        if status == reqwest::StatusCode::OK && resume_from > 0 {
+            ctx.log_task(
+                LogLevel::Warn,
+                format!("服务器忽略 Range，删除 .part 从 0 写入: {request_url}"),
+            );
+        }
+        // 流式重试/首次真正开始写之前清空 .part（嗅探阶段已提前返回，不会走到这里）。
+        // 块位图随之失效，一并删除，避免下次误用。
+        let _ = tokio::fs::remove_file(part).await;
+        let _ = tokio::fs::remove_file(crate::part_meta::meta_path_for(part)).await;
+        ctx.stats.downloaded.store(0, Ordering::Relaxed);
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(false) // 上一次尝试的残留已在上方删除
+        .truncate(!append)
         .open(part)
         .await?;
+    if append {
+        file.seek(tokio::io::SeekFrom::Start(resume_from)).await?;
+    }
     let mut stream = resp.bytes_stream();
     let idle_timeout = ctx.options.watchdog_idle_timeout;
     let first_byte_timeout = ctx.options.watchdog_first_byte_timeout;
@@ -1541,7 +1864,7 @@ async fn try_streamed_once(
                     }
                     Some(Err(e)) => {
                         return Err(DownloadError::HttpContext {
-                            context: format!("流式读取 {url}"),
+                            context: format!("流式读取 {request_url}"),
                             source: e,
                         });
                     }
@@ -1549,6 +1872,10 @@ async fn try_streamed_once(
                         file.sync_all().await?;
                         let total = ctx.stats.total.load(Ordering::Relaxed);
                         let downloaded = ctx.stats.downloaded.load(Ordering::Relaxed);
+                        let file_len = tokio::fs::metadata(part)
+                            .await
+                            .map(|m| m.len())
+                            .unwrap_or(0);
                         // 空响应体：服务器回 200 却一个字节都没给。镜像节点挂掉/重定向到
                         // 坏节点时就是这样（实测 modrinth.lenmei233.dpdns.org：200 + 空 body）。
                         // 无 Content-Length 时 `total` 为 0，下面的字节数比对覆盖不到，
@@ -1556,12 +1883,16 @@ async fn try_streamed_once(
                         // 直到上层解析才报错（如 zip 的 "Could not find EOCD"）。
                         if downloaded == 0 {
                             return Err(DownloadError::EmptyBody {
-                                url: url.to_string(),
+                                url: request_url.clone(),
                             });
                         }
-                        // 流式 EOF 校验：total 已知时必须字节数一致（chunked 截断兜底）
-                        if total > 0 && downloaded != total {
-                            return Err(DownloadError::Incomplete { expected: total, actual: downloaded });
+                        // 流式 EOF 校验：total 已知时必须字节数与最终文件长度都一致
+                        // （chunked 截断 / 续传追加错位兜底）。
+                        if total > 0 && (downloaded != total || file_len != total) {
+                            return Err(DownloadError::Incomplete {
+                                expected: total,
+                                actual: downloaded.min(file_len),
+                            });
                         }
                         // 该源确实交付了完整数据：解除可能存在的拉黑。
                         ctx.mark_host_alive(&host_of(url));
@@ -1574,13 +1905,13 @@ async fn try_streamed_once(
                 if got_any {
                     if last_activity.elapsed() >= idle_timeout {
                         return Err(DownloadError::Exhausted(format!(
-                            "看门狗: 流式下载无数据超过 {}s（url={url}）",
+                            "看门狗: 流式下载无数据超过 {}s（url={request_url}）",
                             idle_timeout.as_secs()
                         )));
                     }
                 } else if attempt_started.elapsed() >= first_byte_timeout {
                     return Err(DownloadError::Exhausted(format!(
-                        "看门狗: 流式响应体首字节超时 {}s（url={url}）",
+                        "看门狗: 流式响应体首字节超时 {}s（url={request_url}）",
                         first_byte_timeout.as_secs()
                     )));
                 }
@@ -1682,7 +2013,7 @@ async fn try_split(
     seg_handles: &mut HashMap<u32, AbortHandle>,
     seg_counter: Arc<AtomicU32>,
 ) {
-    const MIN_SPLIT_REMAINING: u64 = 2 * 1024 * 1024;
+    let min_split_remaining = ctx.segment_policy.min_split_remaining;
     let target = segments
         .values()
         .filter(|s| seg_handles.contains_key(&s.index) && !s.finished())
@@ -1694,7 +2025,7 @@ async fn try_split(
     if seg
         .len()
         .saturating_sub(seg.downloaded.load(Ordering::Relaxed))
-        < MIN_SPLIT_REMAINING
+        < min_split_remaining
     {
         return;
     }
@@ -1707,16 +2038,25 @@ async fn try_split(
     let (a, b) = seg.split(next);
     segments.insert(a.index, a);
     segments.insert(b.index, b);
-    ctx.log(LogLevel::Info, format!("动态拆分: 段 {} → 2 段", seg.index));
+    ctx.log_task(LogLevel::Info, format!("动态拆分: 段 {} → 2 段", seg.index));
 }
 
 // ================= 进度上报 =================
+
+fn smooth_speed_bps(prev: f64, instant: f64) -> f64 {
+    if prev <= 0.0 {
+        instant
+    } else {
+        prev * 0.7 + instant * 0.3
+    }
+}
 
 fn spawn_progress_reporter(ctx: &Arc<RunContext>) -> JoinHandle<()> {
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let throttle = ctx.options.progress_throttle;
         let mut last = (Instant::now(), 0u64);
+        let mut smooth = 0.0f64;
         loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break,
@@ -1724,11 +2064,13 @@ fn spawn_progress_reporter(ctx: &Arc<RunContext>) -> JoinHandle<()> {
             }
             let downloaded = ctx.stats.downloaded.load(Ordering::Relaxed);
             let elapsed = last.0.elapsed().as_secs_f64();
-            let speed_bps = if elapsed > 0.0 {
-                ((downloaded.saturating_sub(last.1)) as f64 / elapsed).round() as u64
+            let instant = if elapsed > 0.0 {
+                (downloaded.saturating_sub(last.1)) as f64 / elapsed
             } else {
-                0
+                0.0
             };
+            smooth = smooth_speed_bps(smooth, instant);
+            let speed_bps = smooth.round() as u64;
             let _ = ctx.events.send(DownloadEvent::Progress {
                 id: ctx.task.id,
                 downloaded,
@@ -2038,10 +2380,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::{
         ensure_disk_space, is_retryable_status, normalize_dest, parse_content_range, probe_key,
-        retry_after_secs,
+        retry_after_secs, smooth_speed_bps,
     };
     use crate::DownloadError;
     use std::path::Path;
+
+    #[test]
+    fn smooth_speed_uses_ewma_after_first_sample() {
+        assert_eq!(smooth_speed_bps(0.0, 1000.0), 1000.0);
+        let next = smooth_speed_bps(1000.0, 2000.0);
+        assert!((next - 1300.0).abs() < 1e-6, "0.7*1000+0.3*2000=1300");
+    }
 
     #[test]
     fn probe_key_includes_scheme_and_port() {
