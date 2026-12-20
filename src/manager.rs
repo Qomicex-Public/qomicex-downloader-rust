@@ -72,6 +72,8 @@ struct Inner {
     /// 学习到的重定向源主机（首次经 H2/H3 命中 H1 落地主机后写入，跨任务共享）：
     /// 后续同源任务直接走 H1，不再多打一次请求。
     learned_h1_hosts: Arc<StdMutex<HashSet<String>>>,
+    /// 源主机 → 重定向落地 origin（同路径重定向；跨任务共享，供跳过嗅探复用）。
+    resolved_origins: Arc<StdMutex<HashMap<String, String>>>,
     /// IP 级健康表 + 自定义解析器；代理生效时为 None（对端是代理，归因失真）。
     ip_health: Option<Arc<IpHealth>>,
     /// 正在写入的目标路径（规范化后）。同一 dest 的并发任务会互相覆盖同一个
@@ -117,6 +119,7 @@ impl DownloadManager {
             host_probe: Arc::new(StdRwLock::new(HashMap::new())),
             host_dead: Arc::new(StdMutex::new(HashMap::new())),
             learned_h1_hosts: Arc::new(StdMutex::new(HashSet::new())),
+            resolved_origins: Arc::new(StdMutex::new(HashMap::new())),
             ip_health,
             dest_locks: Arc::new(StdMutex::new(HashSet::new())),
             aggregator: StdMutex::new(None),
@@ -629,6 +632,11 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
         .task
         .max_segments
         .unwrap_or(inner.options.max_segments);
+    let primary_host = crate::engine::host_of(&urls[0]);
+    let mut segment_policy = inner.options.segment_policy_for_host(&primary_host);
+    if let Some(size) = entry.task.segment_size {
+        segment_policy.segment_size = size;
+    }
     let _ = inner.events.send(DownloadEvent::Log {
         level: LogLevel::Info,
         message: format!(
@@ -650,6 +658,7 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
         urls: StdMutex::new(urls),
         resolved_url: StdMutex::new(None),
         options: inner.options.clone(),
+        segment_policy,
         stats: entry.stats.clone(),
         h2: inner.h2.clone(),
         h1: inner.h1.clone(),
@@ -660,6 +669,7 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
         host_probe: inner.host_probe.clone(),
         dead_hosts: inner.host_dead.clone(),
         learned_h1_hosts: inner.learned_h1_hosts.clone(),
+        resolved_origins: inner.resolved_origins.clone(),
         ip_health: inner.ip_health.clone(),
         ranged_attempted: AtomicBool::new(false),
         recent_errors: StdMutex::new(std::collections::VecDeque::new()),
@@ -779,5 +789,31 @@ mod tests {
             ..Default::default()
         };
         assert!(d.host_needs_h1("libraries.minecraft.net"));
+    }
+
+    #[test]
+    fn h1_hosts_use_smaller_segment_policy_with_optional_override() {
+        let d = DownloadOptions {
+            h1_parallel_hosts: vec!["cdn.modrinth.com".to_string()],
+            ..Default::default()
+        };
+        let h1 = d.segment_policy_for_host("cdn.modrinth.com");
+        assert_eq!(h1.split_threshold, 1024 * 1024);
+        assert_eq!(h1.segment_size, 2 * 1024 * 1024);
+        assert_eq!(h1.min_split_remaining, 512 * 1024);
+        let other = d.segment_policy_for_host("libraries.minecraft.net");
+        assert_eq!(other, crate::task::SegmentPolicy::default());
+
+        let custom = crate::task::SegmentPolicy {
+            split_threshold: 1234,
+            segment_size: 5678,
+            min_split_remaining: 90,
+        };
+        let d = DownloadOptions {
+            h1_parallel_hosts: vec!["cdn.modrinth.com".to_string()],
+            h1_segment_policy: Some(custom),
+            ..Default::default()
+        };
+        assert_eq!(d.segment_policy_for_host("cdn.modrinth.com"), custom);
     }
 }

@@ -303,6 +303,35 @@ async fn handle_conn(
     // GET 响应体分块 + 可选延迟：Vec<(块, 写前延迟)>
     let mut body_parts: Vec<(Vec<u8>, Option<Duration>)> = Vec::new();
 
+    if path == "/stall-once" && behavior.chunked {
+        if let Some(stall) = behavior.stall {
+            let first = conn_count
+                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+            let header =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let split = if first {
+                1024.min(data.len())
+            } else {
+                data.len()
+            };
+            for chunk in data[..split].chunks(16 * 1024) {
+                body_parts.push((format!("{:x}\r\n", chunk.len()).into_bytes(), None));
+                body_parts.push((chunk.to_vec(), None));
+                body_parts.push((b"\r\n".to_vec(), None));
+            }
+            if split < data.len() {
+                for (i, chunk) in data[split..].chunks(16 * 1024).enumerate() {
+                    body_parts.push((format!("{:x}\r\n", chunk.len()).into_bytes(), None));
+                    body_parts.push((chunk.to_vec(), if i == 0 { Some(stall) } else { None }));
+                    body_parts.push((b"\r\n".to_vec(), None));
+                }
+            }
+            body_parts.push((b"0\r\n\r\n".to_vec(), None));
+            return write_parts(&mut stream, header, &body_parts).await;
+        }
+    }
+
     if behavior.chunked {
         let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
         for chunk in data.chunks(16 * 1024) {
@@ -369,7 +398,14 @@ async fn handle_conn(
                 return write_response(&mut stream, header.as_bytes(), &[], None).await;
             }
             let header = if a == 0 && b == total - 1 && range.is_none() {
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n")
+                let accept = if behavior.no_range {
+                    ""
+                } else {
+                    "Accept-Ranges: bytes\r\n"
+                };
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{accept}Connection: close\r\n\r\n"
+                )
             } else {
                 format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
@@ -391,8 +427,13 @@ async fn handle_conn(
     let total = data.len() as u64;
     let parsed_range = parse_range(range.as_deref());
     if behavior.no_range || behavior.lie_range || parsed_range.is_none() {
+        let accept = if behavior.no_range {
+            ""
+        } else {
+            "Accept-Ranges: bytes\r\n"
+        };
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{accept}Connection: close\r\n\r\n"
         );
         body_parts.push((data.to_vec(), None));
         return write_parts(&mut stream, &header, &body_parts).await;
