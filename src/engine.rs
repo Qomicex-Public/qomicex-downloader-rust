@@ -2043,11 +2043,20 @@ async fn try_split(
 
 // ================= 进度上报 =================
 
+fn smooth_speed_bps(prev: f64, instant: f64) -> f64 {
+    if prev <= 0.0 {
+        instant
+    } else {
+        prev * 0.7 + instant * 0.3
+    }
+}
+
 fn spawn_progress_reporter(ctx: &Arc<RunContext>) -> JoinHandle<()> {
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let throttle = ctx.options.progress_throttle;
         let mut last = (Instant::now(), 0u64);
+        let mut smooth = 0.0f64;
         loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break,
@@ -2055,11 +2064,13 @@ fn spawn_progress_reporter(ctx: &Arc<RunContext>) -> JoinHandle<()> {
             }
             let downloaded = ctx.stats.downloaded.load(Ordering::Relaxed);
             let elapsed = last.0.elapsed().as_secs_f64();
-            let speed_bps = if elapsed > 0.0 {
-                ((downloaded.saturating_sub(last.1)) as f64 / elapsed).round() as u64
+            let instant = if elapsed > 0.0 {
+                (downloaded.saturating_sub(last.1)) as f64 / elapsed
             } else {
-                0
+                0.0
             };
+            smooth = smooth_speed_bps(smooth, instant);
+            let speed_bps = smooth.round() as u64;
             let _ = ctx.events.send(DownloadEvent::Progress {
                 id: ctx.task.id,
                 downloaded,
@@ -2369,10 +2380,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::{
         ensure_disk_space, is_retryable_status, normalize_dest, parse_content_range, probe_key,
-        retry_after_secs,
+        retry_after_secs, smooth_speed_bps,
     };
     use crate::DownloadError;
     use std::path::Path;
+
+    #[test]
+    fn smooth_speed_uses_ewma_after_first_sample() {
+        assert_eq!(smooth_speed_bps(0.0, 1000.0), 1000.0);
+        let next = smooth_speed_bps(1000.0, 2000.0);
+        assert!((next - 1300.0).abs() < 1e-6, "0.7*1000+0.3*2000=1300");
+    }
 
     #[test]
     fn probe_key_includes_scheme_and_port() {
