@@ -528,7 +528,7 @@ impl RunContext {
             .insert(index, (bps, Instant::now()));
     }
 
-    /// 段完成/中止/拆分后移除速度样本，避免 L1 用已完成段做 peer 基准。
+    /// 段完成或中止后移除速度样本，避免 L1 用已完成段做 peer 基准。
     pub(crate) fn clear_segment_speed(&self, index: u32) {
         self.segment_speeds.lock().unwrap().remove(&index);
     }
@@ -889,7 +889,6 @@ impl Engine {
 
         let mut set: JoinSet<SegmentOutcome> = JoinSet::new();
         let mut seg_handles: HashMap<u32, AbortHandle> = HashMap::new();
-        let seg_counter = Arc::new(AtomicU32::new(10_000));
         let max_segments = ctx.task.max_segments.unwrap_or(opts.max_segments).max(1) as usize;
 
         let reporter = spawn_progress_reporter(ctx);
@@ -901,17 +900,12 @@ impl Engine {
         let mut terminal_failures: HashMap<u32, String> = HashMap::new();
         let mut range_ignored: Option<String> = None;
         let mut terminal_error: Option<String> = None;
-        // issue #6：拆分只有在确实提速时才继续。每次拆分记录当时速率，下一拍比较；
-        // 连续两拍看不出提升就停止拆分（连接数不是瓶颈时继续拆只增加开销与竞争）。
-        let mut split_enabled = true;
-        let mut split_baseline: Option<f64> = None;
-        let mut split_stalls: u32 = 0;
-        let mut last_split_at: Option<Instant> = None;
-        let mut smooth_speed = 0.0f64;
-        let mut last_sample = (Instant::now(), ctx.stats.downloaded.load(Ordering::Relaxed));
+        let period = opts.split_sample_interval.max(Duration::from_millis(1));
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut feedback = SplitFeedback::default();
+        let mut sample = (Instant::now(), ctx.stats.downloaded.load(Ordering::Relaxed));
         loop {
-            // 启动待运行段（受并发上限约束）。拿不到全局段许可时**不启动**，
-            // 但绝不把它当成段失败：许可排队只是并发上限，不是下载错误。
             if range_ignored.is_none() {
                 let now = Instant::now();
                 let mut pending: Vec<Segment> = segments
@@ -991,6 +985,8 @@ impl Engine {
                 continue;
             }
 
+            let mut completed_rate = None;
+            let mut periodic = false;
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
@@ -1009,6 +1005,7 @@ impl Engine {
                                 // 完成段保留：位图重算需要所有段的水位（删掉会让已完成
                                 // 区块重新变回「未覆盖」）。
                                 Ok(()) => {
+                                    completed_rate = segments[&idx].estimate().map(|(_, rate)| rate);
                                     ctx.clear_segment_speed(idx);
                                     rounds.remove(&idx);
                                     retry_at.remove(&idx);
@@ -1061,7 +1058,7 @@ impl Engine {
                         }
                         Some(Err(je)) => {
                             if je.is_cancelled() {
-                                continue; // 被动态拆分 abort，忽略
+                                continue;
                             }
                             // 段任务 panic 属于实现缺陷：保留 .part，带明确原因失败，
                             // 不再静默降级整文件把已下进度删掉。
@@ -1075,52 +1072,44 @@ impl Engine {
                         None => {}
                     }
                 }
-                _ = sleep(opts.split_sample_interval) => {
-                    // 周期性把位图落到 sidecar：崩溃最多重下最后一个采样窗口的数据。
+                _ = tick.tick() => {
                     refresh_bitmap(&mut part_meta, &segments);
                     part_meta.save(&meta_path).await.ok();
-
-                    let now_dl = ctx.stats.downloaded.load(Ordering::Relaxed);
-                    let elapsed = last_sample.0.elapsed().as_secs_f64();
-                    if elapsed > 0.0 {
-                        let inst = now_dl.saturating_sub(last_sample.1) as f64 / elapsed;
-                        smooth_speed = if smooth_speed == 0.0 {
-                            inst
-                        } else {
-                            smooth_speed * 0.7 + inst * 0.3
-                        };
-                    }
-                    last_sample = (Instant::now(), now_dl);
-
-                    // 上一拍拆分后的效果评估。
-                    if let Some(base) = split_baseline.take() {
-                        if smooth_speed > base * 1.1 {
-                            split_stalls = 0;
-                        } else {
-                            split_stalls += 1;
-                            if split_stalls >= 2 && split_enabled {
-                                split_enabled = false;
-                                ctx.log_task(
-                                    LogLevel::Info,
-                                    "拆分连续无提速，停止继续拆分（issue #6）".to_string(),
-                                );
-                            }
-                        }
-                    }
-                    if split_enabled
-                        && seg_handles.len() < max_segments
-                        && ctx.segment_sem.available_permits() > 0
-                        && last_split_at
-                            .is_none_or(|at| at.elapsed() >= opts.split_sample_interval)
-                    {
-                        let before = seg_handles.len();
-                        try_split(ctx, &mut segments, &mut seg_handles, seg_counter.clone()).await;
-                        if seg_handles.len() > before {
-                            last_split_at = Some(Instant::now());
-                            split_baseline = Some(smooth_speed.max(1.0));
-                        }
-                    }
+                    periodic = true;
                 }
+            }
+            if !periodic && completed_rate.is_none() {
+                continue;
+            }
+            let now = Instant::now();
+            let bytes = ctx.stats.downloaded.load(Ordering::Relaxed);
+            let budget = feedback.budget(now, bytes, period);
+            if budget == 0 {
+                continue;
+            }
+            let baseline = bytes.saturating_sub(sample.1) as f64
+                / now.duration_since(sample.0).as_secs_f64().max(0.001);
+            if periodic {
+                sample = (now, bytes);
+            }
+            let available = budget
+                .min(max_segments.saturating_sub(seg_handles.len()))
+                .min(ctx.segment_sem.available_permits());
+            if available == 0
+                || seg_handles.is_empty()
+                || range_ignored.is_some()
+                || !terminal_failures.is_empty()
+                || !retry_at.is_empty()
+                || ctx.cancel.is_cancelled()
+                || segments
+                    .values()
+                    .any(|s| !seg_handles.contains_key(&s.index) && !s.finished())
+            {
+                continue;
+            }
+            if try_split(ctx, &mut segments, &seg_handles, completed_rate, available) {
+                feedback.record(now, bytes, baseline);
+                sample = (now, bytes);
             }
         }
         reporter.abort();
@@ -1386,6 +1375,9 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
         };
         let attempt_start_bytes = seg.downloaded.load(Ordering::Relaxed);
         let result = try_segment_once(&ctx, &mut seg, &attempt_url, allow_rebuild).await;
+        if result.is_err() {
+            seg.end_body();
+        }
         drop(active);
         drop(slot);
         let (reason, timeout, limited) = match result {
@@ -1519,12 +1511,13 @@ async fn try_segment_once(
     allow_rebuild: bool,
 ) -> Result<(), SegError> {
     let from = seg.start + seg.downloaded.load(Ordering::Relaxed);
-    if from > seg.end {
+    let requested_end = seg.end();
+    if from > requested_end {
         return Ok(());
     }
     let attempt_started = Instant::now();
     let attempt_start_bytes = seg.downloaded.load(Ordering::Relaxed);
-    let range = format!("bytes={from}-{}", seg.end);
+    let range = format!("bytes={from}-{requested_end}");
     // aria2 式独立连接：分段请求一律走 HTTP/1.1 客户端，hyper 连接池为并发段自动
     // 建立多条 TCP——HTTP/2 多路复用会把所有段压进同一条流，高 RTT / 按连接限速
     // 的 CDN 上「16 段并行」实际吞吐 = 单流上限（实测镜像源单流 125KB/s vs
@@ -1573,8 +1566,9 @@ async fn try_segment_once(
     if status == reqwest::StatusCode::OK {
         // 200 = 全文件响应：仅当段本身覆盖整个文件且从头开始时合法（服务器对整文件 Range 返回 200）
         let total = ctx.stats.total.load(Ordering::Relaxed);
-        let whole_file_single =
-            seg.start == 0 && seg.end + 1 == total && seg.downloaded.load(Ordering::Relaxed) == 0;
+        let whole_file_single = seg.start == 0
+            && requested_end + 1 == total
+            && seg.downloaded.load(Ordering::Relaxed) == 0;
         if !whole_file_single {
             // 探测缓存翻转为不支持 Range：同主机后续文件直接走流式，不再撞同一堵墙
             ctx.record_range_miss(url);
@@ -1607,10 +1601,10 @@ async fn try_segment_once(
         match parse_content_range(resp.headers()) {
             Some((start, end, total)) => {
                 let bad_total = matches!(total, Some(t) if total_known > 0 && t != total_known);
-                if start != from || end > seg.end || bad_total {
+                if start != from || end > requested_end || bad_total {
                     return Err(SegError::RangeInvalid(format!(
                         "Content-Range 与请求不符: 收到 {start}-{end}/{total:?}，请求 {from}-{}/{}",
-                        seg.end, total_known
+                        requested_end, total_known
                     )));
                 }
             }
@@ -1639,6 +1633,7 @@ async fn try_segment_once(
             timeout: false,
         })?;
 
+    seg.begin_body();
     let mut stream = resp.bytes_stream();
     let idle_timeout = ctx.options.watchdog_idle_timeout;
     let first_byte_timeout = ctx.options.watchdog_first_byte_timeout;
@@ -1664,15 +1659,7 @@ async fn try_segment_once(
                 match chunk {
                     Some(Ok(bytes)) => {
                         // 绝不越过段尾写：多出来的字节属于相邻段，写进去就是静默损坏。
-                        let remaining =
-                            seg.len().saturating_sub(seg.downloaded.load(Ordering::Relaxed));
-                        if remaining == 0 {
-                            return Err(SegError::Retryable {
-                                reason: "响应体超出段范围".into(),
-                                timeout: false,
-                            });
-                        }
-                        let take = (bytes.len() as u64).min(remaining) as usize;
+                        let (take, cut) = seg.reserve(bytes.len(), requested_end);
                         file.write_all(&bytes[..take]).await
                             .map_err(|e| SegError::Retryable {
                                 reason: format!("写 .part 失败: {e}"),
@@ -1683,10 +1670,18 @@ async fn try_segment_once(
                         if let Some(l) = &ctx.limiter {
                             l.acquire(take as u64).await;
                         }
+                        if cut {
+                            drop(stream);
+                            file.sync_data().await.map_err(|e| SegError::Retryable {
+                                reason: format!("sync .part 失败: {e}"), timeout: false,
+                            })?;
+                            ctx.mark_host_alive(&host_of(url));
+                            return Ok(());
+                        }
                         if take < bytes.len() {
                             return Err(SegError::Retryable {
                                 reason: format!(
-                                    "响应体超出段范围: 段剩余 {remaining} 字节，收到 {} 字节",
+                                    "响应体超出段范围: 段剩余 {take} 字节，收到 {} 字节",
                                     bytes.len()
                                 ),
                                 timeout: false,
@@ -2130,19 +2125,18 @@ async fn try_streamed_once(
 /// 段之间互不重叠（拆分只会沿边界切分），因此「块内各段覆盖长度之和 == 块长」
 /// 就等价于该块已完整写入；这个判定是幂等的，重试/拆分都不会重复计数。
 fn refresh_bitmap(meta: &mut crate::part_meta::PartMeta, segments: &HashMap<u32, Segment>) {
+    let spans: Vec<_> = segments
+        .values()
+        .map(|s| {
+            let written = s.downloaded.load(Ordering::Relaxed).min(s.len());
+            (s.start, s.start + written)
+        })
+        .collect();
     for block in 0..meta.used_blocks() {
         let (b0, b1) = meta.block_range(block);
-        let covered: u64 = segments
-            .values()
-            .map(|s| {
-                let ws = s.start;
-                let we = (s.start + s.downloaded.load(Ordering::Relaxed)).min(s.end + 1);
-                if we <= b0 || ws >= b1 {
-                    0
-                } else {
-                    we.min(b1) - ws.max(b0)
-                }
-            })
+        let covered: u64 = spans
+            .iter()
+            .map(|&(start, end)| end.min(b1).saturating_sub(start.max(b0)))
             .sum();
         meta.set_complete(block, covered == b1 - b0);
     }
@@ -2207,43 +2201,98 @@ fn ensure_disk_space(part: &Path, total: u64) -> Result<(), DownloadError> {
 }
 // ================= 动态拆分 =================
 
-/// 动态拆分：周期性检查，把剩余字节最多的活跃段一分为二（并行度提升）。
-/// 段任务被 abort 后已写字节保留，新段从拆分点继续。
-/// 下限 2MB（对齐 aria2 `--min-split-size` 思路）：拆分要付出「abort 在途连接 +
-/// 新建 TCP/TLS 握手 + abort 瞬间在途数据重下」的代价，剩余不足兆级的段拆了
-/// 只会更慢——实测 64KB 下限时尾段被反复拆碎，末段吞吐从 ~10MB/s 掉到 <1MB/s。
-async fn try_split(
-    ctx: &Arc<RunContext>,
-    segments: &mut HashMap<u32, Segment>,
-    seg_handles: &mut HashMap<u32, AbortHandle>,
-    seg_counter: Arc<AtomicU32>,
-) {
-    let min_split_remaining = ctx.segment_policy.min_split_remaining;
-    let target = segments
-        .values()
-        .filter(|s| seg_handles.contains_key(&s.index) && !s.finished())
-        .max_by_key(|s| s.len().saturating_sub(s.downloaded.load(Ordering::Relaxed)))
-        .cloned();
-    let Some(seg) = target else {
-        return;
+#[derive(Default)]
+struct SplitFeedback {
+    trial: Option<(Instant, u64, f64)>,
+    stalls: u8,
+}
+
+impl SplitFeedback {
+    fn record(&mut self, now: Instant, bytes: u64, baseline: f64) {
+        self.trial = Some((now, bytes, baseline));
+    }
+
+    fn budget(&mut self, now: Instant, bytes: u64, period: Duration) -> usize {
+        if let Some((start, initial, baseline)) = self.trial {
+            let elapsed = now.duration_since(start);
+            // 固定节拍之间的实际间隔会受上一次位图落盘延迟影响。
+            if elapsed + (period / 20).min(Duration::from_millis(20)) < period {
+                return 0;
+            }
+            self.trial = None;
+            let rate = bytes.saturating_sub(initial) as f64 / elapsed.as_secs_f64();
+            if rate > baseline * 1.1 {
+                self.stalls = 0;
+                return 2;
+            }
+            self.stalls += 1;
+        }
+        usize::from(self.stalls < 2)
+    }
+}
+
+fn split_plan(left: u64, rate: f64, helper: Option<f64>) -> Option<(f64, f64)> {
+    if left < 2 || rate <= 0.0 {
+        return None;
+    }
+    let eta = left as f64 / rate;
+    let other = helper.unwrap_or(rate);
+    // 预留一次新请求的起步时间；只有已完成的快连接提供证据时才多分给它。
+    let setup = 0.1;
+    let keep = if other > rate * 2.0 {
+        ((rate + setup * other / eta) / (rate + other)).clamp(0.125, 0.5)
+    } else {
+        0.5
     };
-    if seg
-        .len()
-        .saturating_sub(seg.downloaded.load(Ordering::Relaxed))
-        < min_split_remaining
-    {
-        return;
+    let finish = (eta * keep).max(setup + left as f64 * (1.0 - keep) / other);
+    (eta - finish >= 0.15).then_some((eta, keep))
+}
+
+fn try_split(
+    ctx: &RunContext,
+    segments: &mut HashMap<u32, Segment>,
+    handles: &HashMap<u32, AbortHandle>,
+    helper: Option<f64>,
+    budget: usize,
+) -> bool {
+    let minimum = ctx.segment_policy.min_split_remaining;
+    let mut candidates: Vec<_> = handles
+        .keys()
+        .filter_map(|idx| {
+            let (left, rate) = segments.get(idx)?.estimate()?;
+            if left < minimum {
+                return None;
+            }
+            let (eta, keep) = split_plan(left, rate, helper)?;
+            Some((*idx, eta, keep))
+        })
+        .collect();
+    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let Some(&(_, longest, _)) = candidates.first() else {
+        return false;
+    };
+    if let Ok(url) = reqwest::Url::parse(&ctx.current_url()) {
+        if ctx.throttles.gate(&url, true).current().is_some() {
+            return false;
+        }
     }
-    segments.remove(&seg.index);
-    if let Some(h) = seg_handles.remove(&seg.index) {
-        h.abort();
+    let mut changed = false;
+    for (idx, eta, keep) in candidates.into_iter().take(budget) {
+        if eta < longest * 0.9 {
+            break;
+        }
+        let next = segments.len() as u32;
+        let Some(tail) = segments[&idx].split(next, minimum, keep) else {
+            continue;
+        };
+        ctx.log_task(
+            LogLevel::Info,
+            format!("动态拆分: 段 {idx} 尾部交给段 {next}，起点 {}", tail.start),
+        );
+        segments.insert(next, tail);
+        changed = true;
     }
-    ctx.clear_segment_speed(seg.index);
-    let next = seg_counter.fetch_add(1, Ordering::Relaxed);
-    let (a, b) = seg.split(next);
-    segments.insert(a.index, a);
-    segments.insert(b.index, b);
-    ctx.log_task(LogLevel::Info, format!("动态拆分: 段 {} → 2 段", seg.index));
+    changed
 }
 
 // ================= 进度上报 =================
@@ -2329,7 +2378,7 @@ fn watchdog_snapshot(
         human_bytes(got),
         human_bytes(seg.len()),
         seg.start,
-        seg.end,
+        seg.end(),
         from,
         human_bytes(remaining),
     )
@@ -2589,6 +2638,51 @@ mod tests {
     };
     use crate::DownloadError;
     use std::path::Path;
+
+    #[test]
+    fn split_feedback_requires_a_window_and_stops_after_two_misses() {
+        let mut f = super::SplitFeedback::default();
+        let t = super::Instant::now();
+        let window = super::Duration::from_secs(1);
+        f.record(t, 0, 100.0);
+        assert_eq!(f.budget(t + window / 2, 90, window), 0);
+        assert_eq!(f.budget(t + window, 110, window), 1);
+        f.record(t + window, 110, 100.0);
+        assert_eq!(f.budget(t + window * 2, 260, window), 2);
+        f.record(t + window * 2, 260, 150.0);
+        assert_eq!(f.budget(t + window * 3, 400, window), 1);
+        f.record(t + window * 3, 400, 140.0);
+        assert_eq!(f.budget(t + window * 4, 520, window), 0);
+        assert_eq!(f.budget(t + window * 5, 1000, window), 0);
+    }
+
+    #[test]
+    fn rescue_prefers_long_eta_and_rejects_unprofitable_ranges() {
+        let (slow, keep) = super::split_plan(2000, 100.0, Some(1000.0)).unwrap();
+        let (fast, half) = super::split_plan(8000, 8000.0, None).unwrap();
+        assert!(slow > fast && keep < half);
+        assert_eq!(half, 0.5);
+        assert!(super::split_plan(100, 1000.0, None).is_none());
+        assert!(super::split_plan(1000, 500.0, Some(100.0)).is_none());
+    }
+
+    #[test]
+    fn split_bitmap_requires_both_writers_to_cover_a_block() {
+        use super::Ordering;
+        let mut meta = crate::part_meta::PartMeta::new("url", 100, None, 50);
+        let first = super::Segment::new(0, 0, 99);
+        first.downloaded.store(60, Ordering::Relaxed);
+        first.begin_body();
+        let tail = first.split(1, 2, 0.5).unwrap();
+        tail.downloaded.store(20, Ordering::Relaxed);
+        let segments = super::HashMap::from([(0, first.clone()), (1, tail)]);
+        first.reserve(20, 99);
+        super::refresh_bitmap(&mut meta, &segments);
+        assert_eq!(meta.resumable_bytes(0, 100), 50);
+        first.downloaded.store(80, Ordering::Relaxed);
+        super::refresh_bitmap(&mut meta, &segments);
+        assert!(meta.all_complete());
+    }
 
     #[test]
     fn smooth_speed_uses_ewma_after_first_sample() {
