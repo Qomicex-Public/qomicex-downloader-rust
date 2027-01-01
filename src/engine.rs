@@ -31,6 +31,7 @@ pub(crate) struct DownloadStats {
 /// 任务运行上下文（由 manager 构造）。
 pub(crate) struct RunContext {
     pub throttles: Arc<OriginThrottles>,
+    pub worker: WorkerSlot,
     /// 全局段许可（跨任务共享），限制聚合连接数（issue #5）。
     pub segment_sem: Arc<tokio::sync::Semaphore>,
     /// 全局限速（None = 不限速），跨任务共享。
@@ -147,79 +148,225 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 const RECOVERY_CONCURRENCY: usize = 4;
 
 struct Throttle {
-    until: Instant,
+    until: StdMutex<Option<Instant>>,
     recovery: Arc<tokio::sync::Semaphore>,
+    changed: tokio::sync::Notify,
+}
+
+impl Default for Throttle {
+    fn default() -> Self {
+        Self {
+            until: StdMutex::new(None),
+            recovery: Arc::new(tokio::sync::Semaphore::new(RECOVERY_CONCURRENCY)),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl Throttle {
+    fn current(&self) -> Option<Instant> {
+        self.until
+            .lock()
+            .unwrap()
+            .filter(|t| *t + RECOVERY_WINDOW > Instant::now())
+    }
 }
 
 #[derive(Default)]
-pub(crate) struct OriginThrottles(StdMutex<HashMap<String, Throttle>>);
+struct Origins {
+    gates: HashMap<String, Arc<Throttle>>,
+    redirects: HashMap<reqwest::Url, std::sync::Weak<Throttle>>,
+    next_cleanup: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct OriginThrottles(StdMutex<Origins>);
 
 impl OriginThrottles {
-    fn limit(&self, url: &str, headers: &reqwest::header::HeaderMap) {
-        let now = Instant::now();
-        let until = now + Duration::from_secs(retry_after_secs(headers).unwrap_or(1).min(30));
+    fn gate(&self, url: &reqwest::Url, follow_alias: bool) -> Arc<Throttle> {
         let mut entries = self.0.lock().unwrap();
-        entries.retain(|_, v| v.until + RECOVERY_WINDOW > now);
-        let entry = entries.entry(probe_key(url)).or_insert_with(|| Throttle {
-            until,
-            recovery: Arc::new(tokio::sync::Semaphore::new(RECOVERY_CONCURRENCY)),
-        });
-        entry.until = entry.until.max(until);
+        let now = Instant::now();
+        if entries.next_cleanup.is_none_or(|at| at <= now) {
+            entries
+                .gates
+                .retain(|_, gate| Arc::strong_count(gate) > 1 || gate.current().is_some());
+            entries
+                .redirects
+                .retain(|_, weak| weak.upgrade().is_some_and(|gate| gate.current().is_some()));
+            entries.next_cleanup = Some(now + RECOVERY_WINDOW);
+        }
+        if follow_alias {
+            if let Some(gate) = entries
+                .redirects
+                .get(url)
+                .and_then(std::sync::Weak::upgrade)
+            {
+                if gate.current().is_some() {
+                    return gate;
+                }
+            }
+        }
+        entries
+            .gates
+            .entry(url.origin().ascii_serialization())
+            .or_default()
+            .clone()
     }
 
-    fn current(&self, key: &str) -> Option<(Instant, Arc<tokio::sync::Semaphore>)> {
-        let entries = self.0.lock().unwrap();
-        let entry = entries.get(key)?;
-        (Instant::now() < entry.until + RECOVERY_WINDOW)
-            .then(|| (entry.until, entry.recovery.clone()))
+    fn limit(&self, requested: &str, resp: &reqwest::Response) {
+        let until = Instant::now()
+            + Duration::from_secs(retry_after_secs(resp.headers()).unwrap_or(1).min(30));
+        let gate = self.gate(resp.url(), false);
+        {
+            let mut deadline = gate.until.lock().unwrap();
+            *deadline = Some(deadline.map_or(until, |old| old.max(until)));
+        }
+        if let Ok(source) = reqwest::Url::parse(requested) {
+            if source.origin() != resp.url().origin() {
+                let mut entries = self.0.lock().unwrap();
+                entries
+                    .redirects
+                    .insert(source.clone(), Arc::downgrade(&gate));
+                if let Some(previous) = entries.gates.get(&source.origin().ascii_serialization()) {
+                    previous.changed.notify_waiters();
+                }
+            }
+        }
+        gate.changed.notify_waiters();
+    }
+}
+
+type WorkerGuard = tokio::sync::OwnedRwLockReadGuard<Option<OwnedSemaphorePermit>>;
+
+pub(crate) struct WorkerSlot {
+    permit: Arc<tokio::sync::RwLock<Option<OwnedSemaphorePermit>>>,
+    refill: tokio::sync::Mutex<()>,
+    pool: Arc<tokio::sync::Semaphore>,
+    dispatch: Arc<tokio::sync::Notify>,
+}
+
+impl WorkerSlot {
+    pub(crate) fn new(permit: OwnedSemaphorePermit, dispatch: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            refill: tokio::sync::Mutex::new(()),
+            pool: permit.semaphore().clone(),
+            permit: Arc::new(tokio::sync::RwLock::new(Some(permit))),
+            dispatch,
+        }
+    }
+
+    async fn acquire(&self) -> Option<WorkerGuard> {
+        let _refill = self.refill.lock().await;
+        let guard = self.permit.clone().read_owned().await;
+        if guard.is_some() {
+            return Some(guard);
+        }
+        drop(guard);
+        let mut guard = self.permit.clone().write_owned().await;
+        if guard.is_none() {
+            *guard = Some(self.pool.clone().acquire_owned().await.ok()?);
+        }
+        Some(tokio::sync::OwnedRwLockWriteGuard::downgrade(guard))
+    }
+
+    pub(crate) async fn finish(&self) {
+        self.permit.write().await.take();
+    }
+
+    // 在途请求持读锁，只有全部退出后才能把文件名额交还给派发器。
+    fn park(&self) {
+        if self
+            .permit
+            .try_write()
+            .ok()
+            .and_then(|mut p| p.take())
+            .is_some()
+        {
+            self.dispatch.notify_one();
+        }
     }
 }
 
 struct RequestSlot {
+    _worker: WorkerGuard,
     _recovery: Option<OwnedSemaphorePermit>,
     _segment: Option<OwnedSemaphorePermit>,
 }
 
 impl RunContext {
     async fn request_slot(&self, url: &str, segmented: bool) -> Option<RequestSlot> {
-        let key = probe_key(url);
+        let parsed = reqwest::Url::parse(url).ok();
         loop {
             if self.cancel.is_cancelled() {
                 return None;
             }
-            let mut recovery = None;
-            if let Some((until, sem)) = self.throttles.current(&key) {
-                if until > Instant::now() {
-                    tokio::select! {
-                        _ = self.cancel.cancelled() => return None,
-                        _ = tokio::time::sleep_until(until.into()) => continue,
-                    }
-                }
-                recovery = tokio::select! {
-                    _ = self.cancel.cancelled() => return None,
-                    _ = tokio::time::sleep_until((until + RECOVERY_WINDOW).into()) => continue,
-                    p = sem.acquire_owned() => Some(p.ok()?),
-                };
-            }
-            let segment = if segmented {
+            let gate = parsed
+                .as_ref()
+                .map(|url| self.throttles.gate(url, true))
+                .unwrap_or_default();
+            let changed = gate.changed.notified();
+            tokio::pin!(changed);
+            if let Some(until) = gate.current().filter(|at| *at > Instant::now()) {
+                self.log_task(LogLevel::Debug, "等待来源限流冷却".into());
+                self.worker.park();
                 tokio::select! {
                     _ = self.cancel.cancelled() => return None,
+                    _ = tokio::time::sleep_until(until.into()) => continue,
+                }
+            }
+            let worker = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                _ = &mut changed => continue,
+                p = self.worker.acquire() => p?,
+            };
+            if gate.current().is_some_and(|at| at > Instant::now()) {
+                continue;
+            }
+            let mut segment = if segmented {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return None,
+                    _ = &mut changed => continue,
                     p = self.segment_sem.clone().acquire_owned() => Some(p.ok()?),
                 }
             } else {
                 None
             };
-            // 排队期间其他请求可能收到 429，必须释放已拿到的许可再等。
-            if let Some((until, sem)) = self.throttles.current(&key) {
-                if Instant::now() < until
-                    || !recovery
-                        .as_ref()
-                        .is_some_and(|p| Arc::ptr_eq(p.semaphore(), &sem))
-                {
+            let mut recovery = None;
+            if let Some(until) = gate.current() {
+                if until > Instant::now() {
                     continue;
                 }
+                match gate.recovery.clone().try_acquire_owned() {
+                    Ok(p) => recovery = Some(p),
+                    Err(_) => {
+                        drop(segment.take());
+                        let permit = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => return None,
+                            _ = &mut changed => continue,
+                            _ = tokio::time::sleep_until((until + RECOVERY_WINDOW).into()) => continue,
+                            p = gate.recovery.clone().acquire_owned() => p.ok()?,
+                        };
+                        if segmented {
+                            let Ok(p) = self.segment_sem.clone().try_acquire_owned() else {
+                                continue;
+                            };
+                            segment = Some(p);
+                        }
+                        recovery = Some(permit);
+                    }
+                }
+            }
+            if self.cancel.is_cancelled() {
+                return None;
+            }
+            if gate.current().is_some_and(|at| at > Instant::now()) {
+                continue;
             }
             return Some(RequestSlot {
+                _worker: worker,
                 _recovery: recovery,
                 _segment: segment,
             });
@@ -1184,6 +1331,9 @@ impl Engine {
                             );
                             return Err(e);
                         }
+                        if limited {
+                            ctx.worker.park();
+                        }
                         let delay = backoff(opts, attempt);
                         ctx.log_task(
                             LogLevel::Warn,
@@ -1346,6 +1496,9 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
         if timeout && !progressed && attempt >= 2 {
             return (idx, Err(SegFailure::Exhausted(reason)));
         }
+        if limited {
+            ctx.worker.park();
+        }
         let delay = backoff(&ctx.options, attempt);
         ctx.log_task(
             LogLevel::Warn,
@@ -1385,7 +1538,12 @@ async fn try_segment_once(
         .headers(ctx.headers.clone())
         .header(reqwest::header::RANGE, range.clone())
         .send();
-    let resp = match tokio::time::timeout(ctx.options.timeout, send).await {
+    let response = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => return Err(SegError::Cancelled),
+        result = tokio::time::timeout(ctx.options.timeout, send) => result,
+    };
+    let resp = match response {
         Ok(r) => r.map_err(|e| SegError::Retryable {
             reason: describe_reqwest_error(&e),
             timeout: e.is_timeout(),
@@ -1426,7 +1584,7 @@ async fn try_segment_once(
     if !status.is_success() {
         let code = status.as_u16();
         if code == 429 {
-            ctx.throttles.limit(url, resp.headers());
+            ctx.throttles.limit(url, &resp);
             return Err(SegError::RateLimited(format!("HTTP {status} ({url})")));
         }
         let msg = format!("HTTP {status} ({url})");
@@ -1687,7 +1845,11 @@ async fn send_streamed_request(
         // 源站重定向到已知 H1 落地主机：丢弃本次响应头（尚未读 body），学习该源
         // 并用 H1 重发一次。每任务最多一次；学习后后续任务直接走 H1。
         let landed = sent.url().clone();
-        if !retried_h1 && !ctx.uses_h1_for(url) && ctx.uses_h1_for(landed.as_str()) {
+        if sent.status() != reqwest::StatusCode::TOO_MANY_REQUESTS
+            && !retried_h1
+            && !ctx.uses_h1_for(url)
+            && ctx.uses_h1_for(landed.as_str())
+        {
             let source_host = host_of(url);
             ctx.learn_h1_redirect(&source_host);
             ctx.log_task(
@@ -1724,7 +1886,11 @@ async fn try_streamed_once(
             .request_slot(&request_url, false)
             .await
             .ok_or(DownloadError::Cancelled)?;
-        let resp = send_streamed_request(ctx, &request_url, range_header.as_deref()).await?;
+        let resp = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(DownloadError::Cancelled),
+            result = send_streamed_request(ctx, &request_url, range_header.as_deref()) => result?,
+        };
         let status = resp.status();
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
             && resume_from > 0
@@ -1794,7 +1960,7 @@ async fn try_streamed_once(
     if !status.is_success() {
         let code = status.as_u16();
         if code == 429 {
-            ctx.throttles.limit(&request_url, resp.headers());
+            ctx.throttles.limit(&request_url, &resp);
         }
         return Err(DownloadError::HttpStatus {
             status: code,
@@ -2429,6 +2595,26 @@ mod tests {
         assert_eq!(smooth_speed_bps(0.0, 1000.0), 1000.0);
         let next = smooth_speed_bps(1000.0, 2000.0);
         assert!((next - 1300.0).abs() < 1e-6, "0.7*1000+0.3*2000=1300");
+    }
+
+    #[test]
+    fn throttle_shares_normalized_origins_and_prunes_idle_entries() {
+        let origins = super::OriginThrottles::default();
+        let gate = |url| origins.gate(&reqwest::Url::parse(url).unwrap(), true);
+        let first = gate("HTTPS://Example.COM:443?sig=1");
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &gate("https://example.com?sig=2")
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            &gate("https://example.com:444/")
+        ));
+        *first.until.lock().unwrap() = Some(super::Instant::now() - super::RECOVERY_WINDOW);
+        drop(first);
+        origins.0.lock().unwrap().next_cleanup = None;
+        let _other = gate("https://other.example/");
+        assert_eq!(origins.0.lock().unwrap().gates.len(), 1);
     }
 
     #[test]

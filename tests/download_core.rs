@@ -1813,6 +1813,54 @@ async fn local_reuse_without_expected_size_still_copies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn wait_for_cooldown(rx: &mut Receiver<DownloadEvent>, id: u64) {
+    let expected = format!("[task {id}] 等待来源限流冷却");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if matches!(rx.recv().await.unwrap(), DownloadEvent::Log { message, .. } if message == expected) {
+                break;
+            }
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn redirected_throttle_yields_only_worker_and_blocks_direct_requests() {
+    let target = MockServer::start(
+        1024,
+        Behavior {
+            retry_after: Some((3, 1)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let source = MockServer::start(
+        1024,
+        Behavior {
+            redirect_to: Some(target.url("retry429")),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("redirect-cooldown");
+    let m = DownloadManager::new(fast_opts(), 1);
+    let mut rx = m.subscribe();
+    let first = m.add(DownloadTask::new(source.url("redir"), dir.join("first")));
+    wait_for_cooldown(&mut rx, first).await;
+    let direct = m.add(DownloadTask::new(target.url("file"), dir.join("direct")));
+    wait_for_cooldown(&mut rx, direct).await;
+    let healthy = m.add(DownloadTask::new(source.url("file"), dir.join("healthy")));
+    assert_eq!(
+        wait_terminal(&m, healthy, Duration::from_secs(1)).await,
+        TaskState::Completed
+    );
+    assert_eq!(target.plain_gets(), 1);
+    m.cancel(first).await.unwrap();
+    m.cancel(direct).await.unwrap();
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn throttled_ranges_yield_global_slot_and_pause_same_origin() {
     let limited = MockServer::start(
@@ -1842,7 +1890,9 @@ async fn throttled_ranges_yield_global_slot_and_pause_same_origin() {
     .await
     .unwrap();
     let other = m.add(DownloadTask::new(healthy.url("file"), dir.join("other")));
+    let mut rx = m.subscribe();
     let same = m.add(DownloadTask::new(limited.url("file"), dir.join("same")));
+    wait_for_cooldown(&mut rx, same).await;
     assert_eq!(
         wait_terminal(&m, other, Duration::from_secs(1)).await,
         TaskState::Completed
@@ -1857,6 +1907,71 @@ async fn throttled_ranges_yield_global_slot_and_pause_same_origin() {
         );
         assert_eq!(std::fs::read(dir.join(file)).unwrap(), *limited.data);
     }
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn pending_ranges_leave_recovery_capacity_for_streams() {
+    let busy = MockServer::start(
+        1024 * 1024,
+        Behavior {
+            throttle: Some((128 * 1024, 128 * 1024)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let recovering = MockServer::start(
+        1024 * 1024,
+        Behavior {
+            retry_after: Some((0, 1)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("recovery-stream");
+    let mut opts = fast_opts();
+    opts.max_total_segments = 1;
+    opts.segment_size = 128 * 1024;
+    opts.split_threshold = 1024;
+    let m = DownloadManager::new(opts, 4);
+    let active = m.add(DownloadTask::new(busy.url("throttle"), dir.join("active")));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while busy.range_requests() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let trigger = m.add(
+        DownloadTask::new(recovering.url("retry429"), dir.join("trigger")).with_max_retries(0),
+    );
+    assert_eq!(
+        wait_terminal(&m, trigger, Duration::from_secs(2)).await,
+        TaskState::Failed
+    );
+    let mut rx = m.subscribe();
+    let queued = m.add(DownloadTask::new(
+        recovering.url("file"),
+        dir.join("queued"),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(rx.recv().await.unwrap(), DownloadEvent::Progress { id, total, active_segments: 0, .. } if id == queued && total > 0) { break; }
+        }
+    }).await.unwrap();
+    let stream = m.add(DownloadTask::new(
+        recovering.url("small"),
+        dir.join("stream"),
+    ));
+    assert_eq!(
+        wait_terminal(&m, stream, Duration::from_secs(2)).await,
+        TaskState::Completed
+    );
+    assert_eq!(std::fs::read(dir.join("stream")).unwrap(), b"ok");
+    assert_eq!(recovering.range_requests(), 0);
+    m.cancel(queued).await.unwrap();
+    m.cancel(active).await.unwrap();
     m.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

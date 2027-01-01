@@ -423,6 +423,16 @@ async fn handle_conn(
         }
     }
 
+    if path == "/small" {
+        return write_response(
+            &mut stream,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            b"ok",
+            None,
+        )
+        .await;
+    }
+
     // 正常路径：Range 支持
     let total = data.len() as u64;
     let parsed_range = parse_range(range.as_deref());

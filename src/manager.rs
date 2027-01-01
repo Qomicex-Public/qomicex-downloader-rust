@@ -667,6 +667,7 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
         h3: inner.h3.clone(),
         segment_sem: inner.segment_sem.clone(),
         throttles: inner.throttles.clone(),
+        worker: crate::engine::WorkerSlot::new(permit, inner.dispatch.clone()),
         limiter: inner.limiter.clone(),
         use_h3: AtomicBool::new(inner.h3.is_some()),
         host_probe: inner.host_probe.clone(),
@@ -718,7 +719,7 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
         state: final_state,
         detail,
     });
-    drop(permit);
+    ctx.worker.finish().await;
     // 唤醒派发循环接手队列中的下一个任务
     inner.dispatch.notify_one();
 }
