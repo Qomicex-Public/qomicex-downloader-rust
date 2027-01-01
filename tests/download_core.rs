@@ -1813,6 +1813,103 @@ async fn local_reuse_without_expected_size_still_copies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn throttled_ranges_yield_global_slot_and_pause_same_origin() {
+    let limited = MockServer::start(
+        1024 * 1024,
+        Behavior {
+            retry_after: Some((2, 1)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let healthy = MockServer::start(1024 * 1024, Behavior::default()).await;
+    let dir = tmp_dir("range429");
+    let mut opts = fast_opts();
+    opts.max_total_segments = 1;
+    opts.segment_size = 256 * 1024;
+    opts.split_threshold = 1024;
+    let m = DownloadManager::new(opts, 3);
+    let first = m.add(DownloadTask::new(
+        limited.url("range429"),
+        dir.join("first"),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limited.flaky_requests() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let other = m.add(DownloadTask::new(healthy.url("file"), dir.join("other")));
+    let same = m.add(DownloadTask::new(limited.url("file"), dir.join("same")));
+    assert_eq!(
+        wait_terminal(&m, other, Duration::from_secs(1)).await,
+        TaskState::Completed
+    );
+    assert!(healthy.range_requests() > 0);
+    assert_eq!(limited.range_requests(), 1);
+    assert_eq!(limited.plain_gets(), 1);
+    for (id, file) in [(first, "first"), (same, "same")] {
+        assert_eq!(
+            wait_terminal(&m, id, Duration::from_secs(10)).await,
+            TaskState::Completed
+        );
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), *limited.data);
+    }
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn recovery_limits_new_requests_and_releases_on_cancel() {
+    let server = MockServer::start(
+        1024,
+        Behavior {
+            retry_after: Some((0, 1)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("recover-limit");
+    let m = DownloadManager::new(fast_opts(), 6);
+    let trigger =
+        m.add(DownloadTask::new(server.url("retry429"), dir.join("trigger")).with_max_retries(0));
+    assert_eq!(
+        wait_terminal(&m, trigger, Duration::from_secs(2)).await,
+        TaskState::Failed
+    );
+    let ids: Vec<_> = (0..4)
+        .map(|i| {
+            m.add(DownloadTask::new(
+                server.url("hang"),
+                dir.join(i.to_string()),
+            ))
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.plain_gets() < 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = m.add(DownloadTask::new(server.url("file"), dir.join("pending")));
+    assert_eq!(
+        wait_state(&m, pending, TaskState::Downloading, Duration::from_secs(1)).await,
+        TaskState::Downloading
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.plain_gets(), 5);
+    m.cancel(ids[0]).await.unwrap();
+    assert_eq!(
+        wait_terminal(&m, pending, Duration::from_secs(2)).await,
+        TaskState::Completed
+    );
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// issue #7 / #12：404 立即换镜像，不在坏源上耗尽重试预算。
 #[tokio::test]
 async fn http_404_switches_mirror_without_retry_storm() {

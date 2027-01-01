@@ -230,7 +230,7 @@ async fn handle_conn(
         return write_response(&mut stream, resp.as_bytes(), &[], None).await;
     }
 
-    if path == "/retry429" && method == "GET" {
+    if method == "GET" && (path == "/retry429" || (path == "/range429" && range.is_some())) {
         let (secs, times) = behavior.retry_after.unwrap_or((0, 0));
         let count = flaky_count.fetch_add(1, Ordering::Relaxed);
         if count < times {

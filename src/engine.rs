@@ -30,6 +30,7 @@ pub(crate) struct DownloadStats {
 
 /// 任务运行上下文（由 manager 构造）。
 pub(crate) struct RunContext {
+    pub throttles: Arc<OriginThrottles>,
     /// 全局段许可（跨任务共享），限制聚合连接数（issue #5）。
     pub segment_sem: Arc<tokio::sync::Semaphore>,
     /// 全局限速（None = 不限速），跨任务共享。
@@ -142,7 +143,89 @@ pub(crate) fn probe_key(url: &str) -> String {
     format!("{scheme}://{host}:{port}")
 }
 
+const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+const RECOVERY_CONCURRENCY: usize = 4;
+
+struct Throttle {
+    until: Instant,
+    recovery: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Default)]
+pub(crate) struct OriginThrottles(StdMutex<HashMap<String, Throttle>>);
+
+impl OriginThrottles {
+    fn limit(&self, url: &str, headers: &reqwest::header::HeaderMap) {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(retry_after_secs(headers).unwrap_or(1).min(30));
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|_, v| v.until + RECOVERY_WINDOW > now);
+        let entry = entries.entry(probe_key(url)).or_insert_with(|| Throttle {
+            until,
+            recovery: Arc::new(tokio::sync::Semaphore::new(RECOVERY_CONCURRENCY)),
+        });
+        entry.until = entry.until.max(until);
+    }
+
+    fn current(&self, key: &str) -> Option<(Instant, Arc<tokio::sync::Semaphore>)> {
+        let entries = self.0.lock().unwrap();
+        let entry = entries.get(key)?;
+        (Instant::now() < entry.until + RECOVERY_WINDOW)
+            .then(|| (entry.until, entry.recovery.clone()))
+    }
+}
+
+struct RequestSlot {
+    _recovery: Option<OwnedSemaphorePermit>,
+    _segment: Option<OwnedSemaphorePermit>,
+}
+
 impl RunContext {
+    async fn request_slot(&self, url: &str, segmented: bool) -> Option<RequestSlot> {
+        let key = probe_key(url);
+        loop {
+            if self.cancel.is_cancelled() {
+                return None;
+            }
+            let mut recovery = None;
+            if let Some((until, sem)) = self.throttles.current(&key) {
+                if until > Instant::now() {
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return None,
+                        _ = tokio::time::sleep_until(until.into()) => continue,
+                    }
+                }
+                recovery = tokio::select! {
+                    _ = self.cancel.cancelled() => return None,
+                    _ = tokio::time::sleep_until((until + RECOVERY_WINDOW).into()) => continue,
+                    p = sem.acquire_owned() => Some(p.ok()?),
+                };
+            }
+            let segment = if segmented {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => return None,
+                    p = self.segment_sem.clone().acquire_owned() => Some(p.ok()?),
+                }
+            } else {
+                None
+            };
+            // 排队期间其他请求可能收到 429，必须释放已拿到的许可再等。
+            if let Some((until, sem)) = self.throttles.current(&key) {
+                if Instant::now() < until
+                    || !recovery
+                        .as_ref()
+                        .is_some_and(|p| Arc::ptr_eq(p.semaphore(), &sem))
+                {
+                    continue;
+                }
+            }
+            return Some(RequestSlot {
+                _recovery: recovery,
+                _segment: segment,
+            });
+        }
+    }
+
     /// 拉黑宿主（本次任务在该源上一个字节都没拿到）。
     pub(crate) fn mark_host_dead(&self, host: &str) {
         self.dead_hosts
@@ -478,6 +561,7 @@ type SegmentOutcome = (u32, Result<(), SegFailure>);
 
 #[derive(Debug)]
 enum SegError {
+    RateLimited(String),
     Cancelled,
     /// 真错误：扣 `max_retries` 预算。`timeout` 标记「零字节 + 超时」类失败，
     /// 供无镜像可换时的快速失败判定；429/5xx 等瞬态错误不受其影响。
@@ -1060,10 +1144,11 @@ impl Engine {
                                 continue;
                             }
                         }
-                        if !got_bytes {
+                        let limited = matches!(e, DownloadError::HttpStatus { status: 429, .. });
+                        if !got_bytes && !limited {
                             ctx.mark_source_dead(&url);
                         }
-                        if !got_bytes && ctx.has_other_url() {
+                        if !got_bytes && !limited && ctx.has_other_url() {
                             if let Some(next) = next_mirror(ctx, &mut tried) {
                                 attempt = 0;
                                 url = next;
@@ -1131,22 +1216,6 @@ impl Drop for ActiveSegmentGuard {
     }
 }
 
-async fn acquire_segment_slot(
-    ctx: &Arc<RunContext>,
-) -> Option<(OwnedSemaphorePermit, ActiveSegmentGuard)> {
-    let permit = tokio::select! {
-        _ = ctx.cancel.cancelled() => return None,
-        p = ctx.segment_sem.clone().acquire_owned() => p.ok()?,
-    };
-    ctx.stats.active_segments.fetch_add(1, Ordering::Relaxed);
-    Some((
-        permit,
-        ActiveSegmentGuard {
-            stats: ctx.stats.clone(),
-        },
-    ))
-}
-
 async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
     let idx = seg.index;
     let max_retries = ctx.task.max_retries.unwrap_or(ctx.options.max_retries);
@@ -1157,22 +1226,19 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
     // L1 软重启预算：与 max_retries 完全独立，超限后不再杀段，只保留 idle 超时。
     let mut rebuilds: u32 = 0;
     let mut allow_rebuild = true;
-    let mut slot = match acquire_segment_slot(&ctx).await {
-        Some(s) => s,
-        None if ctx.cancel.is_cancelled() => return (idx, Err(SegFailure::Cancelled)),
-        None => {
-            return (
-                idx,
-                Err(SegFailure::Exhausted("全局段许可已关闭".to_string())),
-            )
-        }
-    };
     loop {
-        if ctx.cancel.is_cancelled() {
+        let Some(slot) = ctx.request_slot(&attempt_url, true).await else {
             return (idx, Err(SegFailure::Cancelled));
-        }
+        };
+        ctx.stats.active_segments.fetch_add(1, Ordering::Relaxed);
+        let active = ActiveSegmentGuard {
+            stats: ctx.stats.clone(),
+        };
         let attempt_start_bytes = seg.downloaded.load(Ordering::Relaxed);
-        match try_segment_once(&ctx, &mut seg, &attempt_url, allow_rebuild).await {
+        let result = try_segment_once(&ctx, &mut seg, &attempt_url, allow_rebuild).await;
+        drop(active);
+        drop(slot);
+        let (reason, timeout, limited) = match result {
             Ok(()) => return (idx, Ok(())),
             Err(SegError::Cancelled) => return (idx, Err(SegFailure::Cancelled)),
             Err(SegError::Rebuild(snapshot)) => {
@@ -1198,21 +1264,11 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
                 // 冷却后重开连接；已写字节保留，从当前 offset 续传。
                 // 退避期间释放全局段许可，避免占着连接名额空睡拖慢其他任务。
                 let cooldown = ctx.options.watchdog_rebuild_cooldown;
-                drop(slot);
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return (idx, Err(SegFailure::Cancelled)),
                     _ = sleep(cooldown) => {}
                 }
-                slot = match acquire_segment_slot(&ctx).await {
-                    Some(s) => s,
-                    None if ctx.cancel.is_cancelled() => return (idx, Err(SegFailure::Cancelled)),
-                    None => {
-                        return (
-                            idx,
-                            Err(SegFailure::Exhausted("全局段许可已关闭".to_string())),
-                        )
-                    }
-                };
+
                 continue;
             }
             Err(SegError::Fatal(reason)) => {
@@ -1248,67 +1304,56 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
                 );
                 return (idx, Err(SegFailure::RangeInvalid(reason)));
             }
-            Err(SegError::Retryable { reason, timeout }) => {
-                ctx.record_error(format!(
-                    "seg {idx} url={attempt_url} attempt={attempt}: {reason}"
-                ));
-                // 快速失败：这一段在本源上一个字节都没拿到 → 源是死的，立刻换源，
-                // 不在同一源上耗尽重试预算。判定按**本次尝试**的字节数：
-                // 段之前已下/续传过字节不代表本次尝试有进展。
-                let progressed = seg.downloaded.load(Ordering::Relaxed) > attempt_start_bytes;
-                if !progressed {
-                    ctx.mark_source_dead(&attempt_url);
-                    if let Some(next) = next_mirror(&ctx, &mut tried) {
-                        attempt = 0;
-                        attempt_url = next;
-                        ctx.log_task(
-                            LogLevel::Warn,
-                            format!("段 {idx}: 源无响应，立即切换镜像 {attempt_url}"),
-                        );
-                        continue;
-                    }
-                }
-                attempt += 1;
-                if attempt > max_retries {
-                    match next_mirror(&ctx, &mut tried) {
-                        Some(next) => {
-                            attempt = 0;
-                            attempt_url = next;
-                            ctx.log_task(
-                                LogLevel::Warn,
-                                format!("段 {idx} 重试耗尽（{reason}），切换镜像 {attempt_url}"),
-                            );
-                            continue;
-                        }
-                        None => return (idx, Err(SegFailure::Exhausted(reason))),
-                    }
-                }
-                // 与流式路径同口径：连续零字节且为超时类失败、没有镜像可换时
-                // 快速失败。429/5xx 等瞬态错误不受此限，照常用满重试预算。
-                if timeout && !progressed && attempt >= 2 {
-                    return (idx, Err(SegFailure::Exhausted(reason)));
-                }
-                let delay = backoff(&ctx.options, attempt);
+            Err(SegError::Retryable { reason, timeout }) => (reason, timeout, false),
+            Err(SegError::RateLimited(reason)) => (reason, false, true),
+        };
+        ctx.record_error(format!(
+            "seg {idx} url={attempt_url} attempt={attempt}: {reason}"
+        ));
+        // 快速失败：这一段在本源上一个字节都没拿到 → 源是死的，立刻换源，
+        // 不在同一源上耗尽重试预算。判定按**本次尝试**的字节数：
+        // 段之前已下/续传过字节不代表本次尝试有进展。
+        let progressed = seg.downloaded.load(Ordering::Relaxed) > attempt_start_bytes;
+        if !progressed && !limited {
+            ctx.mark_source_dead(&attempt_url);
+            if let Some(next) = next_mirror(&ctx, &mut tried) {
+                attempt = 0;
+                attempt_url = next;
                 ctx.log_task(
                     LogLevel::Warn,
-                    format!("段 {idx} 第 {attempt} 次重试（{reason}）"),
+                    format!("段 {idx}: 源无响应，立即切换镜像 {attempt_url}"),
                 );
-                drop(slot);
-                tokio::select! {
-                    _ = ctx.cancel.cancelled() => return (idx, Err(SegFailure::Cancelled)),
-                    _ = sleep(delay) => {}
-                }
-                slot = match acquire_segment_slot(&ctx).await {
-                    Some(s) => s,
-                    None if ctx.cancel.is_cancelled() => return (idx, Err(SegFailure::Cancelled)),
-                    None => {
-                        return (
-                            idx,
-                            Err(SegFailure::Exhausted("全局段许可已关闭".to_string())),
-                        )
-                    }
-                };
+                continue;
             }
+        }
+        attempt += 1;
+        if attempt > max_retries {
+            match next_mirror(&ctx, &mut tried) {
+                Some(next) => {
+                    attempt = 0;
+                    attempt_url = next;
+                    ctx.log_task(
+                        LogLevel::Warn,
+                        format!("段 {idx} 重试耗尽（{reason}），切换镜像 {attempt_url}"),
+                    );
+                    continue;
+                }
+                None => return (idx, Err(SegFailure::Exhausted(reason))),
+            }
+        }
+        // 与流式路径同口径：连续零字节且为超时类失败、没有镜像可换时
+        // 快速失败。429/5xx 等瞬态错误不受此限，照常用满重试预算。
+        if timeout && !progressed && attempt >= 2 {
+            return (idx, Err(SegFailure::Exhausted(reason)));
+        }
+        let delay = backoff(&ctx.options, attempt);
+        ctx.log_task(
+            LogLevel::Warn,
+            format!("段 {idx} 第 {attempt} 次重试（{reason}）"),
+        );
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return (idx, Err(SegFailure::Cancelled)),
+            _ = sleep(delay) => {}
         }
     }
 }
@@ -1381,13 +1426,8 @@ async fn try_segment_once(
     if !status.is_success() {
         let code = status.as_u16();
         if code == 429 {
-            // 429：按 Retry-After 停一下再重试，避免持续触发风控（上限 30s）。
-            if let Some(secs) = retry_after_secs(resp.headers()) {
-                tokio::select! {
-                    _ = ctx.cancel.cancelled() => return Err(SegError::Cancelled),
-                    _ = sleep(Duration::from_secs(secs.min(30))) => {}
-                }
-            }
+            ctx.throttles.limit(url, resp.headers());
+            return Err(SegError::RateLimited(format!("HTTP {status} ({url})")));
         }
         let msg = format!("HTTP {status} ({url})");
         if is_retryable_status(code) {
@@ -1673,13 +1713,17 @@ async fn try_streamed_once(
 ) -> Result<(), DownloadError> {
     let mut resume_from = initial_resume_from;
     let mut retried_restart = false;
-    let (resp, append, total_header, request_url) = loop {
+    let (resp, append, total_header, request_url, _slot) = loop {
         let request_url = if resume_from > 0 {
             ctx.current_url()
         } else {
             url.to_string()
         };
         let range_header = (resume_from > 0).then(|| format!("bytes={resume_from}-"));
+        let slot = ctx
+            .request_slot(&request_url, false)
+            .await
+            .ok_or(DownloadError::Cancelled)?;
         let resp = send_streamed_request(ctx, &request_url, range_header.as_deref()).await?;
         let status = resp.status();
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
@@ -1740,7 +1784,7 @@ async fn try_streamed_once(
         } else if status == reqwest::StatusCode::OK {
             total_header = content_length(resp.headers());
         }
-        break (resp, append, total_header, request_url);
+        break (resp, append, total_header, request_url, slot);
     };
     let status = resp.status();
     ctx.log_task(
@@ -1750,12 +1794,7 @@ async fn try_streamed_once(
     if !status.is_success() {
         let code = status.as_u16();
         if code == 429 {
-            if let Some(secs) = retry_after_secs(resp.headers()) {
-                tokio::select! {
-                    _ = ctx.cancel.cancelled() => return Err(DownloadError::Cancelled),
-                    _ = sleep(Duration::from_secs(secs.min(30))) => {}
-                }
-            }
+            ctx.throttles.limit(&request_url, resp.headers());
         }
         return Err(DownloadError::HttpStatus {
             status: code,
