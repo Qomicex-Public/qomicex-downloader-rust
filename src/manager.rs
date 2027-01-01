@@ -681,6 +681,7 @@ async fn worker(inner: &Arc<Inner>, entry: &Arc<Entry>, permit: tokio::sync::Own
     });
 
     let result = inner.engine.run(&ctx).await;
+    ctx.log_origin_stats();
     // 任务失败：清掉该主机的探测缓存，下次重试仍会重新探测（避免缓存盖住临时故障）；
     // 成功则保留缓存，同主机的后续大量小文件直接下载、不再逐文件探测。
     if result.is_err() {
