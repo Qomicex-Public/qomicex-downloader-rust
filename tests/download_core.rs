@@ -531,8 +531,108 @@ async fn failure_detail_contains_url_and_status() {
 }
 
 #[tokio::test]
+async fn tail_rescue_runs_once_and_keeps_exact_progress() {
+    let server = MockServer::start(
+        4 << 20,
+        Behavior {
+            throttle: Some((192 << 10, 3 << 20)),
+            throttle_skip_first: true,
+            metered_ranges: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("tail-rescue");
+    let dest = dir.join("tail.bin");
+    let m = DownloadManager::new(
+        DownloadOptions {
+            split_threshold: 1024,
+            segment_size: 1 << 20,
+            max_segments: 4,
+            ..fast_opts()
+        },
+        1,
+    );
+    let mut rx = m.subscribe();
+    let id = m.add(DownloadTask::new(server.url("file"), dest.clone()));
+    assert_eq!(
+        wait_terminal(&m, id, Duration::from_secs(10)).await,
+        TaskState::Completed
+    );
+    let logs = drain_events(&mut rx);
+    assert_eq!(logs.iter().filter(|e|matches!(e, DownloadEvent::Log {message,..} if message.contains("tail_rescue=true"))).count(),1);
+    assert_eq!(server.range_requests(), 5);
+    assert_eq!(
+        m.progress(id).await.unwrap().downloaded,
+        server.data.len() as u64
+    );
+    assert_eq!(std::fs::read(dest).unwrap(), *server.data);
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn failed_redirect_reports_landing_origin_without_path() {
+    let target = MockServer::start(1024, Behavior::default()).await;
+    let source = MockServer::start(
+        1024,
+        Behavior {
+            redirect_to: Some(target.url("status404")),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("stats-redirect");
+    let m = DownloadManager::new(fast_opts(), 1);
+    let mut rx = m.subscribe();
+    let id = m.add(DownloadTask::new(source.url("redir"), dir.join("file")));
+    assert_eq!(
+        wait_terminal(&m, id, Duration::from_secs(5)).await,
+        TaskState::Failed
+    );
+    let logs = drain_events(&mut rx);
+    assert!(logs.iter().any(|event| matches!(event,DownloadEvent::Log{message,..}
+        if message.contains("[origin_stats]") && message.contains(&target.url("")) && !message.contains("status404"))));
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn origin_summary_separates_ports_and_excludes_query_and_path() {
+    let servers = [
+        MockServer::start(1024, Behavior::default()).await,
+        MockServer::start(1024, Behavior::default()).await,
+    ];
+    let dir = tmp_dir("stats-port");
+    let m = DownloadManager::new(fast_opts(), 1);
+    let mut rx = m.subscribe();
+    for (i, port) in [0, 0, 1].into_iter().enumerate() {
+        let id = m.add(DownloadTask::new(
+            servers[port].url("private-file?token=sample"),
+            dir.join(i.to_string()),
+        ));
+        assert_eq!(
+            wait_terminal(&m, id, Duration::from_secs(5)).await,
+            TaskState::Completed
+        );
+        let msg = drain_events(&mut rx)
+            .into_iter()
+            .find_map(|e| match e {
+                DownloadEvent::Log { message, .. } if message.contains("[origin_stats]") => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(msg.contains(if i == 1 { "requests=2 " } else { "requests=1 " }));
+        assert!(!msg.contains("private-file") && !msg.contains("token") && !msg.contains("sample"));
+    }
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn dynamic_split_on_speedup() {
-    // 连接 1 慢速（500KB/s），后续连接快速（5MB/s）→ 初始单段 + 周期性拆分 → 段数逐步提升
     let server = MockServer::start(
         4 * 1024 * 1024,
         Behavior {
@@ -1228,16 +1328,11 @@ async fn redirector_rejecting_range_downloads_on_resolved_url() {
 
 #[tokio::test]
 async fn dynamic_split_no_progress_overcount() {
-    // 回归防护：动态拆分 abort 在途段后，新段必须继承「真实」进度基准。
-    // 段任务持有的是 clone 副本，segments map 里的 downloaded 从不回同步；
-    // try_split 若按 map 的过期值计算继承量，被 abort 段已收的字节会被
-    // 新段重复下载并再次累进全局计数 → 进度突破 100%（直连不稳线路必现）。
-    // 场景：首连接限速制造爬行段，其余段瞬间完成；200ms 拆分tick 必然
-    // 选中爬行段（此时真实进度 >0 而 map 仍为 0）。
     let server = MockServer::start(
-        8 * 1024 * 1024,
+        6 * 1024 * 1024,
         Behavior {
-            throttle: Some((500_000, 50_000_000)),
+            throttle: Some((4 << 20, 4 << 20)),
+            metered_ranges: Some(Default::default()),
             ..Default::default()
         },
     )
@@ -1246,24 +1341,92 @@ async fn dynamic_split_no_progress_overcount() {
     let dest = dir.join("split-out.bin");
     let opts = DownloadOptions {
         split_threshold: 1024,
-        segment_size: 2 * 1024 * 1024,
+        segment_size: 6 << 20,
+        max_segments: 2,
+        split_sample_interval: Duration::from_millis(900),
         ..fast_opts()
     };
-    let m = DownloadManager::new(opts, 4);
+    let m = DownloadManager::new(opts, 1);
+    let mut rx = m.subscribe();
     let id = m.add(DownloadTask::new(server.url("file"), dest.clone()));
-    let st = wait_state(&m, id, TaskState::Completed, Duration::from_secs(30)).await;
-    assert_eq!(st, TaskState::Completed, "应正常完成（重叠重写幂等）");
-    assert_eq!(std::fs::read(&dest).unwrap(), *server.data, "内容一致");
-
-    // 完成后统计不再变化：downloaded 超过 total 即证明发生过重叠二次计数。
-    let p = m.progress(id).await.unwrap();
-    assert!(
-        p.downloaded <= p.total,
-        "全局计数超过总量：downloaded={} total={}（进度会显示 {:.1}%）",
-        p.downloaded,
-        p.total,
-        p.downloaded as f64 / p.total as f64 * 100.0
+    assert_eq!(
+        wait_terminal(&m, id, Duration::from_secs(10)).await,
+        TaskState::Completed
     );
+    let mut previous = 0;
+    let mut parallel = false;
+    for event in drain_events(&mut rx) {
+        if let DownloadEvent::Progress {
+            downloaded,
+            active_segments,
+            ..
+        } = event
+        {
+            assert!(downloaded >= previous && downloaded <= server.data.len() as u64);
+            previous = downloaded;
+            parallel |= active_segments == 2;
+        }
+    }
+    assert!(parallel);
+    assert_eq!(server.range_requests(), 2);
+    let p = m.progress(id).await.unwrap();
+    assert_eq!(p.downloaded, server.data.len() as u64);
+    assert_eq!(p.downloaded, p.total);
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.data);
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn idle_segment_rescues_tail_before_timer_and_resume_preserves_bytes() {
+    let server = MockServer::start(
+        2 << 20,
+        Behavior {
+            throttle: Some((192 << 10, 350 << 10)),
+            throttle_skip_first: true,
+            metered_ranges: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("rescue-resume");
+    let dest = dir.join("file");
+    let opts = DownloadOptions {
+        split_threshold: 1024,
+        segment_size: 1 << 20,
+        max_segments: 2,
+        split_sample_interval: Duration::from_secs(30),
+        ..fast_opts()
+    };
+    let m = DownloadManager::new(opts, 1);
+    let mut rx = m.subscribe();
+    let id = m.add(DownloadTask::new(server.url("file"), dest.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(rx.recv().await.unwrap(), DownloadEvent::Log { message, .. }
+                if message.contains("tail_rescue=true"))
+            {
+                break;
+            }
+        }
+        while server.range_requests() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    m.pause(id).await.unwrap();
+    assert_eq!(m.state(id).await.unwrap(), TaskState::Paused);
+    m.resume(id).await.unwrap();
+    assert_eq!(
+        wait_terminal(&m, id, Duration::from_secs(10)).await,
+        TaskState::Completed
+    );
+    assert_eq!(
+        m.progress(id).await.unwrap().downloaded,
+        server.data.len() as u64
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), *server.data);
     m.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2065,6 +2228,7 @@ async fn http_429_honors_retry_after() {
     let dir = tmp_dir("retry-after");
     let dest = dir.join("r.bin");
     let m = DownloadManager::new(fast_opts(), 1);
+    let mut rx = m.subscribe();
     let start = std::time::Instant::now();
     let id = m.add(DownloadTask::new(server.url("retry429"), dest.clone()));
     assert_eq!(
@@ -2077,6 +2241,9 @@ async fn http_429_honors_retry_after() {
         elapsed >= Duration::from_millis(900),
         "Retry-After: 1 应至少等待 0.9s，实际 {elapsed:?}"
     );
+    assert!(drain_events(&mut rx).iter().any(|event| matches!(event,
+        DownloadEvent::Log {message, ..} if message.contains("[origin_stats]") &&
+        message.contains("http429=1") && !message.contains("retry429"))));
     m.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

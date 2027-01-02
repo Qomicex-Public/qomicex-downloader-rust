@@ -45,6 +45,10 @@ pub struct Behavior {
     /// `/throttle` 的第一个连接是流式嗅探（只读响应头就丢弃），把它算作慢连接
     /// 会让真正的分段连接全部变快。置 true 时跳过第 0 个连接，从第 1 个开始慢。
     pub throttle_skip_first: bool,
+    pub header_delay: Duration,
+    pub jitter: Duration,
+    /// 压测按绝对时间发送，统计成功写入套接字的 Range 响应体字节。
+    pub metered_ranges: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// `/status404` 恒返回 404。
     pub status404: bool,
     /// 206 响应的 `Content-Range` 始终从 0 开始（与请求区间不符），
@@ -193,6 +197,9 @@ async fn handle_conn(
         }
     }
     let range = headers.get("range").cloned();
+    if !behavior.header_delay.is_zero() {
+        tokio::time::sleep(behavior.header_delay).await;
+    }
     match method.as_str() {
         "HEAD" => {
             head_count.fetch_add(1, Ordering::Relaxed);
@@ -370,6 +377,26 @@ async fn handle_conn(
                 b - a + 1
             )
         };
+        if let Some(sent) = &behavior.metered_ranges {
+            stream.write_all(header.as_bytes()).await?;
+            let start = tokio::time::Instant::now();
+            let mut bytes = 0usize;
+            for chunk in data[a as usize..=b as usize].chunks(32 * 1024) {
+                bytes += chunk.len();
+                tokio::time::sleep_until(
+                    start + Duration::from_secs_f64(bytes as f64 / rate as f64),
+                )
+                .await;
+                if !behavior.jitter.is_zero() && bytes.is_multiple_of(256 * 1024) {
+                    tokio::time::sleep(behavior.jitter).await;
+                }
+                stream.write_all(chunk).await?;
+                if range.is_some() {
+                    sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                }
+            }
+            return Ok(());
+        }
         let mut offset = a as usize;
         let end = b as usize;
         while offset <= end {

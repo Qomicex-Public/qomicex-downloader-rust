@@ -31,6 +31,7 @@ pub(crate) struct DownloadStats {
 /// 任务运行上下文（由 manager 构造）。
 pub(crate) struct RunContext {
     pub throttles: Arc<OriginThrottles>,
+    pub last_response: ResponseOrigin,
     pub worker: WorkerSlot,
     /// 全局段许可（跨任务共享），限制聚合连接数（issue #5）。
     pub segment_sem: Arc<tokio::sync::Semaphore>,
@@ -148,6 +149,7 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 const RECOVERY_CONCURRENCY: usize = 4;
 
 struct Throttle {
+    stats: StdMutex<crate::origin_stats::OriginStats>,
     until: StdMutex<Option<Instant>>,
     recovery: Arc<tokio::sync::Semaphore>,
     changed: tokio::sync::Notify,
@@ -156,6 +158,7 @@ struct Throttle {
 impl Default for Throttle {
     fn default() -> Self {
         Self {
+            stats: StdMutex::default(),
             until: StdMutex::new(None),
             recovery: Arc::new(tokio::sync::Semaphore::new(RECOVERY_CONCURRENCY)),
             changed: tokio::sync::Notify::new(),
@@ -164,6 +167,15 @@ impl Default for Throttle {
 }
 
 impl Throttle {
+    fn completed_body(&self, start: Instant, first: Option<Instant>, bytes: u64) {
+        if let Some(first) = first {
+            self.stats
+                .lock()
+                .unwrap()
+                .body(first.duration_since(start), first.elapsed(), bytes);
+        }
+    }
+
     fn current(&self) -> Option<Instant> {
         self.until
             .lock()
@@ -179,6 +191,31 @@ struct Origins {
     next_cleanup: Option<Instant>,
 }
 
+const MAX_RETAINED_ORIGINS: usize = 256;
+
+impl Origins {
+    fn make_room(&mut self) {
+        if self.gates.len() < MAX_RETAINED_ORIGINS {
+            return;
+        }
+        // 活跃请求与冷却期必须继续共享同一把信号量。
+        let mut idle: Vec<_> = self
+            .gates
+            .iter()
+            .filter(|(_, g)| Arc::strong_count(g) == 1 && g.current().is_none())
+            .map(|(key, gate)| (gate.stats.lock().unwrap().last_activity(), key.clone()))
+            .collect();
+        idle.sort_unstable();
+        let count = self.gates.len() - MAX_RETAINED_ORIGINS + 1;
+        for (_, key) in idle.into_iter().take(count.max(MAX_RETAINED_ORIGINS / 8)) {
+            self.gates.remove(&key);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ResponseOrigin(StdMutex<Option<(String, Arc<Throttle>)>>);
+
 #[derive(Default)]
 pub(crate) struct OriginThrottles(StdMutex<Origins>);
 
@@ -187,12 +224,17 @@ impl OriginThrottles {
         let mut entries = self.0.lock().unwrap();
         let now = Instant::now();
         if entries.next_cleanup.is_none_or(|at| at <= now) {
-            entries
-                .gates
-                .retain(|_, gate| Arc::strong_count(gate) > 1 || gate.current().is_some());
+            entries.gates.retain(|_, gate| {
+                Arc::strong_count(gate) > 1
+                    || gate.current().is_some()
+                    || gate.stats.lock().unwrap().fresh(now)
+            });
             entries
                 .redirects
                 .retain(|_, weak| weak.upgrade().is_some_and(|gate| gate.current().is_some()));
+            if entries.gates.len() > MAX_RETAINED_ORIGINS {
+                entries.make_room();
+            }
             entries.next_cleanup = Some(now + RECOVERY_WINDOW);
         }
         if follow_alias {
@@ -206,11 +248,22 @@ impl OriginThrottles {
                 }
             }
         }
-        entries
-            .gates
-            .entry(url.origin().ascii_serialization())
-            .or_default()
-            .clone()
+        let key = url.origin().ascii_serialization();
+        if let Some(gate) = entries.gates.get(&key) {
+            return gate.clone();
+        }
+        entries.make_room();
+        entries.gates.entry(key).or_default().clone()
+    }
+
+    fn failed_send(&self, url: &str, range: bool) {
+        if let Ok(parsed) = reqwest::Url::parse(url) {
+            self.gate(&parsed, false)
+                .stats
+                .lock()
+                .unwrap()
+                .response(None, range);
+        }
     }
 
     fn limit(&self, requested: &str, resp: &reqwest::Response) {
@@ -294,6 +347,39 @@ struct RequestSlot {
 }
 
 impl RunContext {
+    fn response(&self, resp: &reqwest::Response, range: bool) -> Arc<Throttle> {
+        let gate = self.throttles.gate(resp.url(), false);
+        gate.stats
+            .lock()
+            .unwrap()
+            .response(Some(resp.status().as_u16()), range);
+        *self.last_response.0.lock().unwrap() =
+            Some((resp.url().origin().ascii_serialization(), gate.clone()));
+        gate
+    }
+
+    pub(crate) fn log_origin_stats(&self) {
+        let (origin, gate) = match self.last_response.0.lock().unwrap().take() {
+            Some(response) => response,
+            None => {
+                let Ok(url) = reqwest::Url::parse(&self.current_url()) else {
+                    return;
+                };
+                (
+                    url.origin().ascii_serialization(),
+                    self.throttles.gate(&url, false),
+                )
+            }
+        };
+        let stats = *gate.stats.lock().unwrap();
+        if stats.fresh(Instant::now()) {
+            self.log_task(
+                LogLevel::Debug,
+                format!("[origin_stats] {} {}", origin, stats.summary()),
+            );
+        }
+    }
+
     async fn request_slot(&self, url: &str, segmented: bool) -> Option<RequestSlot> {
         let parsed = reqwest::Url::parse(url).ok();
         loop {
@@ -528,7 +614,7 @@ impl RunContext {
             .insert(index, (bps, Instant::now()));
     }
 
-    /// 段完成/中止/拆分后移除速度样本，避免 L1 用已完成段做 peer 基准。
+    /// 段完成或中止后移除速度样本，避免 L1 用已完成段做 peer 基准。
     pub(crate) fn clear_segment_speed(&self, index: u32) {
         self.segment_speeds.lock().unwrap().remove(&index);
     }
@@ -695,6 +781,7 @@ pub(crate) struct Engine;
 
 /// 段失败类别。
 enum SegFailure {
+    Sync(std::io::Error),
     Cancelled,
     /// 真错误：重试轮次耗尽（保留 `.part`，由上层决定是否让用户重试/续传）。
     Exhausted(String),
@@ -708,6 +795,7 @@ type SegmentOutcome = (u32, Result<(), SegFailure>);
 
 #[derive(Debug)]
 enum SegError {
+    Sync(std::io::Error),
     RateLimited(String),
     Cancelled,
     /// 真错误：扣 `max_retries` 预算。`timeout` 标记「零字节 + 超时」类失败，
@@ -889,7 +977,6 @@ impl Engine {
 
         let mut set: JoinSet<SegmentOutcome> = JoinSet::new();
         let mut seg_handles: HashMap<u32, AbortHandle> = HashMap::new();
-        let seg_counter = Arc::new(AtomicU32::new(10_000));
         let max_segments = ctx.task.max_segments.unwrap_or(opts.max_segments).max(1) as usize;
 
         let reporter = spawn_progress_reporter(ctx);
@@ -901,17 +988,12 @@ impl Engine {
         let mut terminal_failures: HashMap<u32, String> = HashMap::new();
         let mut range_ignored: Option<String> = None;
         let mut terminal_error: Option<String> = None;
-        // issue #6：拆分只有在确实提速时才继续。每次拆分记录当时速率，下一拍比较；
-        // 连续两拍看不出提升就停止拆分（连接数不是瓶颈时继续拆只增加开销与竞争）。
-        let mut split_enabled = true;
-        let mut split_baseline: Option<f64> = None;
-        let mut split_stalls: u32 = 0;
-        let mut last_split_at: Option<Instant> = None;
-        let mut smooth_speed = 0.0f64;
-        let mut last_sample = (Instant::now(), ctx.stats.downloaded.load(Ordering::Relaxed));
+        let period = opts.split_sample_interval.max(Duration::from_millis(1));
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut feedback = SplitFeedback::default();
+        let mut sample = (Instant::now(), ctx.stats.downloaded.load(Ordering::Relaxed));
         loop {
-            // 启动待运行段（受并发上限约束）。拿不到全局段许可时**不启动**，
-            // 但绝不把它当成段失败：许可排队只是并发上限，不是下载错误。
             if range_ignored.is_none() {
                 let now = Instant::now();
                 let mut pending: Vec<Segment> = segments
@@ -991,6 +1073,8 @@ impl Engine {
                 continue;
             }
 
+            let mut completed_rate = None;
+            let mut periodic = false;
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
@@ -1009,11 +1093,21 @@ impl Engine {
                                 // 完成段保留：位图重算需要所有段的水位（删掉会让已完成
                                 // 区块重新变回「未覆盖」）。
                                 Ok(()) => {
+                                    completed_rate = segments[&idx].estimate().map(|(_, rate)| rate);
                                     ctx.clear_segment_speed(idx);
                                     rounds.remove(&idx);
                                     retry_at.remove(&idx);
                                 }
                                 Err(SegFailure::Cancelled) => {}
+                                Err(SegFailure::Sync(error)) => {
+                                    reporter.abort();
+                                    set.shutdown().await;
+                                    refresh_bitmap(&mut part_meta, &segments);
+                                    if part_meta.save(&meta_path).await.is_err() {
+                                        let _ = tokio::fs::remove_file(&meta_path).await;
+                                    }
+                                    return Err(DownloadError::Io(error));
+                                }
                                 Err(SegFailure::RangeIgnored(reason)) => {
                                     ctx.clear_segment_speed(idx);
                                     ctx.log_task(
@@ -1061,7 +1155,7 @@ impl Engine {
                         }
                         Some(Err(je)) => {
                             if je.is_cancelled() {
-                                continue; // 被动态拆分 abort，忽略
+                                continue;
                             }
                             // 段任务 panic 属于实现缺陷：保留 .part，带明确原因失败，
                             // 不再静默降级整文件把已下进度删掉。
@@ -1075,52 +1169,51 @@ impl Engine {
                         None => {}
                     }
                 }
-                _ = sleep(opts.split_sample_interval) => {
-                    // 周期性把位图落到 sidecar：崩溃最多重下最后一个采样窗口的数据。
+                _ = tick.tick() => {
                     refresh_bitmap(&mut part_meta, &segments);
                     part_meta.save(&meta_path).await.ok();
-
-                    let now_dl = ctx.stats.downloaded.load(Ordering::Relaxed);
-                    let elapsed = last_sample.0.elapsed().as_secs_f64();
-                    if elapsed > 0.0 {
-                        let inst = now_dl.saturating_sub(last_sample.1) as f64 / elapsed;
-                        smooth_speed = if smooth_speed == 0.0 {
-                            inst
-                        } else {
-                            smooth_speed * 0.7 + inst * 0.3
-                        };
-                    }
-                    last_sample = (Instant::now(), now_dl);
-
-                    // 上一拍拆分后的效果评估。
-                    if let Some(base) = split_baseline.take() {
-                        if smooth_speed > base * 1.1 {
-                            split_stalls = 0;
-                        } else {
-                            split_stalls += 1;
-                            if split_stalls >= 2 && split_enabled {
-                                split_enabled = false;
-                                ctx.log_task(
-                                    LogLevel::Info,
-                                    "拆分连续无提速，停止继续拆分（issue #6）".to_string(),
-                                );
-                            }
-                        }
-                    }
-                    if split_enabled
-                        && seg_handles.len() < max_segments
-                        && ctx.segment_sem.available_permits() > 0
-                        && last_split_at
-                            .is_none_or(|at| at.elapsed() >= opts.split_sample_interval)
-                    {
-                        let before = seg_handles.len();
-                        try_split(ctx, &mut segments, &mut seg_handles, seg_counter.clone()).await;
-                        if seg_handles.len() > before {
-                            last_split_at = Some(Instant::now());
-                            split_baseline = Some(smooth_speed.max(1.0));
-                        }
-                    }
+                    periodic = true;
                 }
+            }
+            if !periodic && completed_rate.is_none() {
+                continue;
+            }
+            let now = Instant::now();
+            let bytes = ctx.stats.downloaded.load(Ordering::Relaxed);
+            let budget = feedback.budget(now, bytes, period);
+            if budget == 0 {
+                continue;
+            }
+            let baseline = bytes.saturating_sub(sample.1) as f64
+                / now.duration_since(sample.0).as_secs_f64().max(0.001);
+            if periodic {
+                sample = (now, bytes);
+            }
+            let available = budget
+                .min(max_segments.saturating_sub(seg_handles.len()))
+                .min(ctx.segment_sem.available_permits());
+            if available == 0
+                || seg_handles.is_empty()
+                || range_ignored.is_some()
+                || !terminal_failures.is_empty()
+                || !retry_at.is_empty()
+                || ctx.cancel.is_cancelled()
+                || segments
+                    .values()
+                    .any(|s| !seg_handles.contains_key(&s.index) && !s.finished())
+            {
+                continue;
+            }
+            if try_split(
+                ctx,
+                &mut segments,
+                &seg_handles,
+                completed_rate,
+                available,
+                &mut feedback,
+            ) {
+                feedback.record(now, bytes, baseline);
+                sample = (now, bytes);
             }
         }
         reporter.abort();
@@ -1386,11 +1479,15 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
         };
         let attempt_start_bytes = seg.downloaded.load(Ordering::Relaxed);
         let result = try_segment_once(&ctx, &mut seg, &attempt_url, allow_rebuild).await;
+        if result.is_err() {
+            seg.end_body();
+        }
         drop(active);
         drop(slot);
         let (reason, timeout, limited) = match result {
             Ok(()) => return (idx, Ok(())),
             Err(SegError::Cancelled) => return (idx, Err(SegFailure::Cancelled)),
+            Err(SegError::Sync(error)) => return (idx, Err(SegFailure::Sync(error))),
             Err(SegError::Rebuild(snapshot)) => {
                 let limit = ctx.options.watchdog_rebuild_limit.max(1);
                 if rebuilds >= limit {
@@ -1511,6 +1608,52 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
     }
 }
 
+async fn sync_with_retry<F, Fut>(
+    seg: &Segment,
+    flush: std::io::Result<()>,
+    mut sync: F,
+) -> Result<(), SegError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    use std::io::ErrorKind;
+    // flush 失败可能丢失后台写入，不能用再次同步代替重写。仅重试临时同步错误。
+    let error = match flush {
+        Err(error) => error,
+        Ok(()) => {
+            let mut retries = 0;
+            loop {
+                match sync().await {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if retries < 2
+                            && matches!(
+                                error.kind(),
+                                ErrorKind::Interrupted
+                                    | ErrorKind::WouldBlock
+                                    | ErrorKind::TimedOut
+                                    | ErrorKind::ResourceBusy
+                            ) =>
+                    {
+                        sleep(Duration::from_millis(50 << retries)).await;
+                        retries += 1;
+                    }
+                    Err(error) => break error,
+                }
+            }
+        }
+    };
+    seg.end_body();
+    seg.downloaded.store(0, Ordering::Relaxed);
+    Err(SegError::Sync(error))
+}
+
+async fn sync_segment(file: &mut tokio::fs::File, seg: &Segment) -> Result<(), SegError> {
+    let flush = file.flush().await;
+    sync_with_retry(seg, flush, || file.sync_data()).await
+}
+
 /// 单段单次尝试：Range 请求 + 流式写盘 + 看门狗。
 async fn try_segment_once(
     ctx: &Arc<RunContext>,
@@ -1519,12 +1662,13 @@ async fn try_segment_once(
     allow_rebuild: bool,
 ) -> Result<(), SegError> {
     let from = seg.start + seg.downloaded.load(Ordering::Relaxed);
-    if from > seg.end {
+    let requested_end = seg.end();
+    if from > requested_end {
         return Ok(());
     }
     let attempt_started = Instant::now();
     let attempt_start_bytes = seg.downloaded.load(Ordering::Relaxed);
-    let range = format!("bytes={from}-{}", seg.end);
+    let range = format!("bytes={from}-{requested_end}");
     // aria2 式独立连接：分段请求一律走 HTTP/1.1 客户端，hyper 连接池为并发段自动
     // 建立多条 TCP——HTTP/2 多路复用会把所有段压进同一条流，高 RTT / 按连接限速
     // 的 CDN 上「16 段并行」实际吞吐 = 单流上限（实测镜像源单流 125KB/s vs
@@ -1543,6 +1687,9 @@ async fn try_segment_once(
         _ = ctx.cancel.cancelled() => return Err(SegError::Cancelled),
         result = tokio::time::timeout(ctx.options.timeout, send) => result,
     };
+    if !matches!(&response, Ok(Ok(_))) {
+        ctx.throttles.failed_send(url, true);
+    }
     let resp = match response {
         Ok(r) => r.map_err(|e| SegError::Retryable {
             reason: describe_reqwest_error(&e),
@@ -1558,6 +1705,8 @@ async fn try_segment_once(
             })
         }
     };
+    let origin = ctx.response(&resp, true);
+    let mut first_byte = None;
     let status = resp.status();
     ctx.log_task(
         LogLevel::Debug,
@@ -1573,8 +1722,9 @@ async fn try_segment_once(
     if status == reqwest::StatusCode::OK {
         // 200 = 全文件响应：仅当段本身覆盖整个文件且从头开始时合法（服务器对整文件 Range 返回 200）
         let total = ctx.stats.total.load(Ordering::Relaxed);
-        let whole_file_single =
-            seg.start == 0 && seg.end + 1 == total && seg.downloaded.load(Ordering::Relaxed) == 0;
+        let whole_file_single = seg.start == 0
+            && requested_end + 1 == total
+            && seg.downloaded.load(Ordering::Relaxed) == 0;
         if !whole_file_single {
             // 探测缓存翻转为不支持 Range：同主机后续文件直接走流式，不再撞同一堵墙
             ctx.record_range_miss(url);
@@ -1607,10 +1757,10 @@ async fn try_segment_once(
         match parse_content_range(resp.headers()) {
             Some((start, end, total)) => {
                 let bad_total = matches!(total, Some(t) if total_known > 0 && t != total_known);
-                if start != from || end > seg.end || bad_total {
+                if start != from || end > requested_end || bad_total {
                     return Err(SegError::RangeInvalid(format!(
                         "Content-Range 与请求不符: 收到 {start}-{end}/{total:?}，请求 {from}-{}/{}",
-                        seg.end, total_known
+                        requested_end, total_known
                     )));
                 }
             }
@@ -1639,6 +1789,7 @@ async fn try_segment_once(
             timeout: false,
         })?;
 
+    seg.begin_body();
     let mut stream = resp.bytes_stream();
     let idle_timeout = ctx.options.watchdog_idle_timeout;
     let first_byte_timeout = ctx.options.watchdog_first_byte_timeout;
@@ -1664,29 +1815,33 @@ async fn try_segment_once(
                 match chunk {
                     Some(Ok(bytes)) => {
                         // 绝不越过段尾写：多出来的字节属于相邻段，写进去就是静默损坏。
-                        let remaining =
-                            seg.len().saturating_sub(seg.downloaded.load(Ordering::Relaxed));
-                        if remaining == 0 {
-                            return Err(SegError::Retryable {
-                                reason: "响应体超出段范围".into(),
-                                timeout: false,
-                            });
-                        }
-                        let take = (bytes.len() as u64).min(remaining) as usize;
+                        if !bytes.is_empty() { first_byte.get_or_insert_with(Instant::now); }
+                        let (take, cut) = seg.reserve(bytes.len(), requested_end);
                         file.write_all(&bytes[..take]).await
                             .map_err(|e| SegError::Retryable {
                                 reason: format!("写 .part 失败: {e}"),
                                 timeout: false,
                             })?;
+                        // 最后一块同步成功后才发布进度，避免暂停时把未确认的段标成完成。
+                        if cut || seg.start + seg.downloaded.load(Ordering::Relaxed) + take as u64 > requested_end {
+                            sync_segment(&mut file, seg).await?;
+                        }
                         seg.downloaded.fetch_add(take as u64, Ordering::Relaxed);
                         ctx.stats.downloaded.fetch_add(take as u64, Ordering::Relaxed);
                         if let Some(l) = &ctx.limiter {
                             l.acquire(take as u64).await;
                         }
+                        if cut {
+                            drop(stream);
+                            origin.completed_body(attempt_started, first_byte,
+                                seg.downloaded.load(Ordering::Relaxed) - attempt_start_bytes);
+                            ctx.mark_host_alive(&host_of(url));
+                            return Ok(());
+                        }
                         if take < bytes.len() {
                             return Err(SegError::Retryable {
                                 reason: format!(
-                                    "响应体超出段范围: 段剩余 {remaining} 字节，收到 {} 字节",
+                                    "响应体超出段范围: 段剩余 {take} 字节，收到 {} 字节",
                                     bytes.len()
                                 ),
                                 timeout: false,
@@ -1699,12 +1854,10 @@ async fn try_segment_once(
                         return Err(stalled(reason));
                     }
                     None => {
-                        file.sync_data().await
-                            .map_err(|e| SegError::Retryable {
-                                reason: format!("sync .part 失败: {e}"),
-                                timeout: false,
-                            })?;
+                        if !seg.finished() { sync_segment(&mut file, seg).await?; }
                         if seg.finished() {
+                            origin.completed_body(attempt_started, first_byte,
+                                seg.downloaded.load(Ordering::Relaxed) - attempt_start_bytes);
                             ctx.mark_host_alive(&host_of(url));
                             return Ok(());
                         }
@@ -1875,7 +2028,7 @@ async fn try_streamed_once(
 ) -> Result<(), DownloadError> {
     let mut resume_from = initial_resume_from;
     let mut retried_restart = false;
-    let (resp, append, total_header, request_url, _slot) = loop {
+    let (resp, append, total_header, request_url, attempt) = loop {
         let request_url = if resume_from > 0 {
             ctx.current_url()
         } else {
@@ -1886,11 +2039,17 @@ async fn try_streamed_once(
             .request_slot(&request_url, false)
             .await
             .ok_or(DownloadError::Cancelled)?;
-        let resp = tokio::select! {
+        let sent_at = Instant::now();
+        let result = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(DownloadError::Cancelled),
-            result = send_streamed_request(ctx, &request_url, range_header.as_deref()) => result?,
+            result = send_streamed_request(ctx, &request_url, range_header.as_deref()) => result,
         };
+        let resp = result.inspect_err(|_| {
+            ctx.throttles
+                .failed_send(&request_url, range_header.is_some())
+        })?;
+        let origin = ctx.response(&resp, range_header.is_some());
         let status = resp.status();
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
             && resume_from > 0
@@ -1950,8 +2109,10 @@ async fn try_streamed_once(
         } else if status == reqwest::StatusCode::OK {
             total_header = content_length(resp.headers());
         }
-        break (resp, append, total_header, request_url, slot);
+        let attempt = (slot, origin, sent_at);
+        break (resp, append, total_header, request_url, attempt);
     };
+    let (_slot, origin, sent_at) = attempt;
     let status = resp.status();
     ctx.log_task(
         LogLevel::Debug,
@@ -2048,6 +2209,8 @@ async fn try_streamed_once(
     let idle_timeout = ctx.options.watchdog_idle_timeout;
     let first_byte_timeout = ctx.options.watchdog_first_byte_timeout;
     let attempt_started = Instant::now();
+    let mut first_byte = None;
+    let initial_bytes = ctx.stats.downloaded.load(Ordering::Relaxed);
     let mut got_any = false;
     let mut last_activity = Instant::now();
     let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
@@ -2059,6 +2222,7 @@ async fn try_streamed_once(
             chunk = stream.next() => {
                 match chunk {
                     Some(Ok(bytes)) => {
+                        if !bytes.is_empty() { first_byte.get_or_insert_with(Instant::now); }
                         got_any = true;
                         file.write_all(&bytes).await?;
                         ctx.stats.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -2099,6 +2263,7 @@ async fn try_streamed_once(
                                 actual: downloaded.min(file_len),
                             });
                         }
+                        origin.completed_body(sent_at, first_byte, downloaded.saturating_sub(initial_bytes));
                         // 该源确实交付了完整数据：解除可能存在的拉黑。
                         ctx.mark_host_alive(&host_of(url));
                         return Ok(());
@@ -2130,19 +2295,18 @@ async fn try_streamed_once(
 /// 段之间互不重叠（拆分只会沿边界切分），因此「块内各段覆盖长度之和 == 块长」
 /// 就等价于该块已完整写入；这个判定是幂等的，重试/拆分都不会重复计数。
 fn refresh_bitmap(meta: &mut crate::part_meta::PartMeta, segments: &HashMap<u32, Segment>) {
+    let spans: Vec<_> = segments
+        .values()
+        .map(|s| {
+            let written = s.downloaded.load(Ordering::Relaxed).min(s.len());
+            (s.start, s.start + written)
+        })
+        .collect();
     for block in 0..meta.used_blocks() {
         let (b0, b1) = meta.block_range(block);
-        let covered: u64 = segments
-            .values()
-            .map(|s| {
-                let ws = s.start;
-                let we = (s.start + s.downloaded.load(Ordering::Relaxed)).min(s.end + 1);
-                if we <= b0 || ws >= b1 {
-                    0
-                } else {
-                    we.min(b1) - ws.max(b0)
-                }
-            })
+        let covered: u64 = spans
+            .iter()
+            .map(|&(start, end)| end.min(b1).saturating_sub(start.max(b0)))
             .sum();
         meta.set_complete(block, covered == b1 - b0);
     }
@@ -2207,43 +2371,144 @@ fn ensure_disk_space(part: &Path, total: u64) -> Result<(), DownloadError> {
 }
 // ================= 动态拆分 =================
 
-/// 动态拆分：周期性检查，把剩余字节最多的活跃段一分为二（并行度提升）。
-/// 段任务被 abort 后已写字节保留，新段从拆分点继续。
-/// 下限 2MB（对齐 aria2 `--min-split-size` 思路）：拆分要付出「abort 在途连接 +
-/// 新建 TCP/TLS 握手 + abort 瞬间在途数据重下」的代价，剩余不足兆级的段拆了
-/// 只会更慢——实测 64KB 下限时尾段被反复拆碎，末段吞吐从 ~10MB/s 掉到 <1MB/s。
-async fn try_split(
-    ctx: &Arc<RunContext>,
-    segments: &mut HashMap<u32, Segment>,
-    seg_handles: &mut HashMap<u32, AbortHandle>,
-    seg_counter: Arc<AtomicU32>,
-) {
-    let min_split_remaining = ctx.segment_policy.min_split_remaining;
-    let target = segments
-        .values()
-        .filter(|s| seg_handles.contains_key(&s.index) && !s.finished())
-        .max_by_key(|s| s.len().saturating_sub(s.downloaded.load(Ordering::Relaxed)))
-        .cloned();
-    let Some(seg) = target else {
-        return;
+#[derive(Default)]
+struct SplitFeedback {
+    trial: Option<(Instant, u64, f64)>,
+    origin: Option<Arc<Throttle>>,
+    rescued: bool,
+    stalls: u8,
+}
+
+impl SplitFeedback {
+    fn record(&mut self, now: Instant, bytes: u64, baseline: f64) {
+        self.trial = Some((now, bytes, baseline));
+    }
+
+    fn budget(&mut self, now: Instant, bytes: u64, period: Duration) -> usize {
+        if let Some((start, initial, baseline)) = self.trial {
+            let elapsed = now.duration_since(start);
+            // 固定节拍之间的实际间隔会受上一次位图落盘延迟影响。
+            if elapsed + (period / 20).min(Duration::from_millis(20)) < period {
+                return 0;
+            }
+            self.trial = None;
+            let rate = bytes.saturating_sub(initial) as f64 / elapsed.as_secs_f64();
+            let improved = rate > baseline * 1.1;
+            if let Some(origin) = self.origin.take() {
+                origin.stats.lock().unwrap().split(improved);
+            }
+            if improved {
+                self.stalls = 0;
+                return 2;
+            }
+            self.stalls += 1;
+        }
+        usize::from(self.stalls < 2)
+    }
+}
+
+fn tail_threshold(total: u64, remaining: u64, lone: bool, eta: f64) -> u64 {
+    if lone && remaining <= 512 * 1024 && eta >= 2.0 {
+        64 * 1024
+    } else if remaining <= total / 20 {
+        256 * 1024
+    } else if remaining <= total / 10 {
+        512 * 1024
+    } else {
+        u64::MAX
+    }
+}
+
+fn split_plan(
+    left: u64,
+    rate: f64,
+    helper: Option<f64>,
+    setup: f64,
+    tail: bool,
+) -> Option<(f64, f64)> {
+    if left < 2 || rate <= 0.0 {
+        return None;
+    }
+    let eta = left as f64 / rate;
+    let other = helper.unwrap_or(rate);
+    let keep = if other > rate * 2.0 {
+        ((rate + setup * other / eta) / (rate + other)).clamp(0.125, 0.5)
+    } else {
+        0.5
     };
-    if seg
-        .len()
-        .saturating_sub(seg.downloaded.load(Ordering::Relaxed))
-        < min_split_remaining
-    {
-        return;
+    let finish = (eta * keep).max(setup + left as f64 * (1.0 - keep) / other);
+    let required = if tail { 0.5 } else { 0.15 };
+    (eta - finish >= required).then_some((eta, keep))
+}
+
+fn try_split(
+    ctx: &RunContext,
+    segments: &mut HashMap<u32, Segment>,
+    handles: &HashMap<u32, AbortHandle>,
+    helper: Option<f64>,
+    budget: usize,
+    feedback: &mut SplitFeedback,
+) -> bool {
+    let Ok(url) = reqwest::Url::parse(&ctx.current_url()) else {
+        return false;
+    };
+    let origin = ctx.throttles.gate(&url, true);
+    if origin.current().is_some() {
+        return false;
     }
-    segments.remove(&seg.index);
-    if let Some(h) = seg_handles.remove(&seg.index) {
-        h.abort();
+    let total = ctx.stats.total.load(Ordering::Relaxed);
+    let remaining = total.saturating_sub(ctx.stats.downloaded.load(Ordering::Relaxed));
+    let normal = ctx.segment_policy.min_split_remaining;
+    let stats = *origin.stats.lock().unwrap();
+    let mut candidates: Vec<_> = handles
+        .keys()
+        .filter_map(|idx| {
+            let (left, rate) = segments.get(idx)?.estimate()?;
+            let tail = left < normal;
+            let minimum = if tail {
+                if feedback.rescued || ctx.limiter.is_some() {
+                    return None;
+                }
+                tail_threshold(total, remaining, handles.len() == 1, left as f64 / rate)
+            } else {
+                normal
+            };
+            if left < minimum {
+                return None;
+            }
+            let setup = if tail { stats.setup() } else { 0.1 };
+            let (eta, keep) = split_plan(left, rate, helper, setup, tail)?;
+            Some((*idx, eta, keep, minimum, tail))
+        })
+        .collect();
+    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let Some(&(_, longest, _, _, _)) = candidates.first() else {
+        return false;
+    };
+    let mut changed = false;
+    for (idx, eta, keep, minimum, tail_rescue) in candidates.into_iter().take(budget) {
+        if eta < longest * 0.9 || (tail_rescue && changed) {
+            break;
+        }
+        let next = segments.len() as u32;
+        let Some(tail) = segments[&idx].split(next, minimum, keep) else {
+            continue;
+        };
+        ctx.log_task(
+            LogLevel::Info,
+            format!("动态拆分: 段 {idx} 尾部交给段 {next}，起点 {} tail_rescue={tail_rescue} eta={eta:.2}s", tail.start),
+        );
+        segments.insert(next, tail);
+        changed = true;
+        if tail_rescue {
+            feedback.rescued = true;
+            break;
+        }
     }
-    ctx.clear_segment_speed(seg.index);
-    let next = seg_counter.fetch_add(1, Ordering::Relaxed);
-    let (a, b) = seg.split(next);
-    segments.insert(a.index, a);
-    segments.insert(b.index, b);
-    ctx.log_task(LogLevel::Info, format!("动态拆分: 段 {} → 2 段", seg.index));
+    if changed {
+        feedback.origin = Some(origin);
+    }
+    changed
 }
 
 // ================= 进度上报 =================
@@ -2329,7 +2594,7 @@ fn watchdog_snapshot(
         human_bytes(got),
         human_bytes(seg.len()),
         seg.start,
-        seg.end,
+        seg.end(),
         from,
         human_bytes(remaining),
     )
@@ -2589,6 +2854,153 @@ mod tests {
     };
     use crate::DownloadError;
     use std::path::Path;
+
+    #[test]
+    fn tail_thresholds_require_progress_or_a_lone_slow_segment() {
+        let kib = 1024;
+        let total = 10000 * kib;
+        assert_eq!(
+            super::tail_threshold(total, 1001 * kib, false, 8.0),
+            u64::MAX
+        );
+        assert_eq!(
+            super::tail_threshold(total, 1000 * kib, false, 8.0),
+            512 * kib
+        );
+        assert_eq!(
+            super::tail_threshold(total, 500 * kib, false, 8.0),
+            256 * kib
+        );
+        assert_eq!(
+            super::tail_threshold(total, 128 * kib, true, 1.9),
+            256 * kib
+        );
+        assert_eq!(super::tail_threshold(total, 128 * kib, true, 2.0), 64 * kib);
+    }
+
+    #[test]
+    fn learned_latency_can_veto_marginal_rescue() {
+        let mut stats = crate::origin_stats::OriginStats::default();
+        assert!(super::split_plan(300_000, 200_000.0, None, stats.setup(), true).is_some());
+        for _ in 0..3 {
+            stats.body(
+                super::Duration::from_millis(400),
+                super::Duration::from_secs(1),
+                200_000,
+            );
+        }
+        assert!(super::split_plan(300_000, 200_000.0, None, stats.setup(), true).is_none());
+        assert!(super::split_plan(300_000, 300_000.0, None, 0.1, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_sync_errors_retry_before_success_or_terminal_failure() {
+        use super::{sync_with_retry, Ordering, SegError, Segment};
+        use std::io::{Error, ErrorKind};
+        let seg = Segment::new(0, 0, 99);
+        seg.downloaded.store(90, Ordering::Relaxed);
+        let mut attempts = 0;
+        sync_with_retry(&seg, Ok(()), || {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(Error::from(ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(seg.downloaded.load(Ordering::Relaxed), 90);
+        attempts = 0;
+        let result = sync_with_retry(&seg, Ok(()), || {
+            attempts += 1;
+            std::future::ready(Err(Error::from(ErrorKind::TimedOut)))
+        })
+        .await;
+        assert!(matches!(result, Err(SegError::Sync(_))));
+        assert_eq!(attempts, 3);
+        assert_eq!(seg.downloaded.load(Ordering::Relaxed), 0);
+        seg.downloaded.store(90, Ordering::Relaxed);
+        let result = sync_with_retry(
+            &seg,
+            Err(Error::from(ErrorKind::WriteZero)),
+            || -> std::future::Ready<std::io::Result<()>> {
+                panic!("flush 失败后不能用 sync 确认写入")
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(SegError::Sync(_))));
+        assert_eq!(seg.downloaded.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn retained_origins_are_bounded_without_evicting_busy_or_cooling_gates() {
+        let origins = super::OriginThrottles::default();
+        let gate = |n| {
+            origins.gate(
+                &reqwest::Url::parse(&format!("https://h{n}.example")).unwrap(),
+                false,
+            )
+        };
+        let busy = gate(0);
+        let cooling = gate(1);
+        *cooling.until.lock().unwrap() =
+            Some(super::Instant::now() + super::Duration::from_secs(60));
+        let weak = std::sync::Arc::downgrade(&cooling);
+        drop(cooling);
+        for i in 2..(super::MAX_RETAINED_ORIGINS * 3) {
+            gate(i).stats.lock().unwrap().response(Some(200), false);
+        }
+        assert!(origins.0.lock().unwrap().gates.len() <= super::MAX_RETAINED_ORIGINS);
+        assert!(std::sync::Arc::ptr_eq(&busy, &gate(0)));
+        assert!(std::sync::Arc::ptr_eq(&weak.upgrade().unwrap(), &gate(1)));
+    }
+
+    #[test]
+    fn split_feedback_requires_a_window_and_stops_after_two_misses() {
+        let mut f = super::SplitFeedback::default();
+        let t = super::Instant::now();
+        let window = super::Duration::from_secs(1);
+        f.record(t, 0, 100.0);
+        assert_eq!(f.budget(t + window / 2, 90, window), 0);
+        assert_eq!(f.budget(t + window, 110, window), 1);
+        f.record(t + window, 110, 100.0);
+        assert_eq!(f.budget(t + window * 2, 260, window), 2);
+        f.record(t + window * 2, 260, 150.0);
+        assert_eq!(f.budget(t + window * 3, 400, window), 1);
+        f.record(t + window * 3, 400, 140.0);
+        assert_eq!(f.budget(t + window * 4, 520, window), 0);
+        assert_eq!(f.budget(t + window * 5, 1000, window), 0);
+    }
+
+    #[test]
+    fn rescue_prefers_long_eta_and_rejects_unprofitable_ranges() {
+        let (slow, keep) = super::split_plan(2000, 100.0, Some(1000.0), 0.1, false).unwrap();
+        let (fast, half) = super::split_plan(8000, 8000.0, None, 0.1, false).unwrap();
+        assert!(slow > fast && keep < half);
+        assert_eq!(half, 0.5);
+        assert!(super::split_plan(100, 1000.0, None, 0.1, false).is_none());
+        assert!(super::split_plan(1000, 500.0, Some(100.0), 0.1, false).is_none());
+    }
+
+    #[test]
+    fn split_bitmap_requires_both_writers_to_cover_a_block() {
+        use super::Ordering;
+        let mut meta = crate::part_meta::PartMeta::new("url", 100, None, 50);
+        let first = super::Segment::new(0, 0, 99);
+        first.downloaded.store(60, Ordering::Relaxed);
+        first.begin_body();
+        let tail = first.split(1, 2, 0.5).unwrap();
+        tail.downloaded.store(20, Ordering::Relaxed);
+        let segments = super::HashMap::from([(0, first.clone()), (1, tail)]);
+        first.reserve(20, 99);
+        super::refresh_bitmap(&mut meta, &segments);
+        assert_eq!(meta.resumable_bytes(0, 100), 50);
+        first.downloaded.store(80, Ordering::Relaxed);
+        super::refresh_bitmap(&mut meta, &segments);
+        assert!(meta.all_complete());
+    }
 
     #[test]
     fn smooth_speed_uses_ewma_after_first_sample() {

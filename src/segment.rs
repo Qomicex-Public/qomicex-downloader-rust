@@ -1,64 +1,97 @@
 // Copyright (C) 2026 Qomicex Launcher Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/// 一个下载段：`[start, end]` 闭区间，`downloaded` 为相对 `start` 已写入字节数。
-///
-/// `downloaded` 是共享原子计数：段任务与 `run_ranged` 的 segments 表持有同一份
-/// `Arc`，任务边下边写，拆分/续传决策读到的一定是真实进度。此前是普通 u64，
-/// 任务只更新自己的 clone 副本、表里的值永远停在 spawn 时刻——`try_split`
-/// 按过期基准继承，被 abort 段已收的字节被新段重复下载并重复累进全局计数，
-/// 进度突破 100%（直连不稳线路 100% 复现）。
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+struct Window {
+    end: u64,
+    reserved: u64,
+    sample: Option<(Instant, u64)>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Segment {
     pub index: u32,
     pub start: u64,
-    pub end: u64,
-    pub downloaded: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub downloaded: Arc<AtomicU64>,
+    window: Arc<Mutex<Window>>,
 }
-
-use std::sync::atomic::Ordering;
 
 impl Segment {
     pub fn new(index: u32, start: u64, end: u64) -> Self {
         Self {
             index,
             start,
-            end,
-            downloaded: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            downloaded: Arc::new(AtomicU64::new(0)),
+            window: Arc::new(Mutex::new(Window {
+                end,
+                reserved: 0,
+                sample: None,
+            })),
         }
     }
 
+    pub fn end(&self) -> u64 {
+        self.window.lock().unwrap().end
+    }
+
     pub fn len(&self) -> u64 {
-        self.end - self.start + 1
+        self.end() - self.start + 1
     }
 
     pub fn finished(&self) -> bool {
         self.downloaded.load(Ordering::Relaxed) >= self.len()
     }
 
-    /// 动态拆分：沿中间切成两段。A 段继承已下载字节（截断到 A 长度），
-    /// B 段从新起点重新下载（重复写区间幂等，安全）。
-    /// 两段各自持全新计数器（不共享父计数器）：父任务 abort 竞态下的残余
-    /// 写入不应污染子段进度。
-    pub fn split(&self, next_index: u32) -> (Segment, Segment) {
-        let len = self.len();
-        let half = len / 2;
-        let dl = self.downloaded.load(Ordering::Relaxed);
-        let a = Segment {
-            index: self.index,
-            start: self.start,
-            end: self.start + half - 1,
-            downloaded: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(dl.min(half))),
-        };
-        let b = Segment {
-            index: next_index,
-            start: self.start + half,
-            end: self.end,
-            downloaded: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-                dl.saturating_sub(half),
-            )),
-        };
-        (a, b)
+    pub fn begin_body(&self) {
+        let mut w = self.window.lock().unwrap();
+        w.reserved = self.downloaded.load(Ordering::Relaxed);
+        w.sample = Some((Instant::now(), w.reserved));
+    }
+
+    pub fn end_body(&self) {
+        self.window.lock().unwrap().sample = None;
+    }
+
+    // 预留与缩短边界共用一把锁。异步写入期间不得把预留区间分给其他任务，
+    // 续传位图和进度则只认 write_all 成功后的 downloaded。
+    pub fn reserve(&self, size: usize, requested_end: u64) -> (usize, bool) {
+        let mut w = self.window.lock().unwrap();
+        let len = w.end - self.start + 1;
+        let take = (len - w.reserved).min(size as u64);
+        w.reserved += take;
+        (take as usize, w.end < requested_end && w.reserved == len)
+    }
+
+    pub fn estimate(&self) -> Option<(u64, f64)> {
+        let w = self.window.lock().unwrap();
+        let (at, base) = w.sample?;
+        let elapsed = at.elapsed();
+        let bytes = self.downloaded.load(Ordering::Relaxed) - base;
+        if elapsed < Duration::from_millis(100) || bytes == 0 {
+            return None;
+        }
+        Some((
+            w.end - self.start + 1 - w.reserved,
+            bytes as f64 / elapsed.as_secs_f64(),
+        ))
+    }
+
+    pub fn split(&self, index: u32, minimum: u64, keep: f64) -> Option<Segment> {
+        let mut w = self.window.lock().unwrap();
+        w.sample?;
+        let left = w.end - self.start + 1 - w.reserved;
+        if left < minimum.max(2) {
+            return None;
+        }
+        let retained = ((left as f64 * keep) as u64).clamp(1, left - 1);
+        let boundary = self.start + w.reserved + retained;
+        let tail = Segment::new(index, boundary, w.end);
+        w.end = boundary - 1;
+        Some(tail)
     }
 }
 
@@ -104,29 +137,77 @@ mod tests {
         let total: u64 = segs.iter().map(|s| s.len()).sum();
         assert_eq!(total, 30 * 1024 * 1024);
         for w in segs.windows(2) {
-            assert_eq!(w[0].end + 1, w[1].start);
+            assert_eq!(w[0].end() + 1, w[1].start);
         }
     }
 
     #[test]
-    fn split_bounds() {
-        let s = Segment::new(0, 0, 99);
-        let (a, b) = s.split(1);
-        assert_eq!(a.len() + b.len(), 100);
-        assert_eq!(a.end + 1, b.start);
-        assert_eq!(
-            a.downloaded.load(Ordering::Relaxed) + b.downloaded.load(Ordering::Relaxed),
-            0
-        );
+    fn concurrent_reserve_and_split_cover_each_byte_once() {
+        let barrier = std::sync::Barrier::new(2);
+        let segments: Vec<_> = (0..1024)
+            .map(|_| {
+                let seg = Segment::new(0, 0, 999);
+                seg.begin_body();
+                seg
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                segments
+                    .iter()
+                    .map(|seg| {
+                        barrier.wait();
+                        let (head, _) = seg.reserve(600, 999);
+                        barrier.wait();
+                        let (rest, _) = seg.reserve(1000, 999);
+                        head + rest
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let tails: Vec<_> = segments
+                .iter()
+                .map(|seg| {
+                    barrier.wait();
+                    let tail = seg.split(1, 2, 0.5).unwrap();
+                    barrier.wait();
+                    tail
+                })
+                .collect();
+            for (written, tail) in writer.join().unwrap().into_iter().zip(tails) {
+                assert_eq!(written as u64, tail.start);
+                assert_eq!(written as u64 + tail.len(), 1000);
+            }
+        });
     }
 
     #[test]
-    fn split_preserves_downloaded() {
-        let s = Segment::new(0, 0, 99);
+    fn split_preserves_written_and_inflight_bytes() {
+        let s = Segment::new(0, 100, 199);
         s.downloaded.store(60, Ordering::Relaxed);
-        let (a, b) = s.split(1);
-        assert_eq!(a.downloaded.load(Ordering::Relaxed), 50);
-        assert_eq!(b.downloaded.load(Ordering::Relaxed), 10);
+        s.begin_body();
+        let writer = s.clone();
+        assert_eq!(writer.reserve(10, 199), (10, false));
+        assert!(s.split(1, 31, 0.5).is_none());
+        let tail = s.split(1, 30, 0.5).unwrap();
+        assert_eq!((writer.end(), tail.start, tail.end()), (184, 185, 199));
+        assert_eq!(s.downloaded.load(Ordering::Relaxed), 60);
+        assert_eq!(tail.downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(writer.reserve(40, 199), (15, true));
+        assert!(s.split(2, 0, 0.5).is_none());
+    }
+
+    #[test]
+    fn split_rechecks_progress_on_retry() {
+        let s = Segment::new(0, 0, 99);
+        assert!(s.split(1, 2, 0.5).is_none());
+        s.begin_body();
+        s.reserve(70, 99);
+        s.end_body();
+        assert!(s.split(1, 2, 0.5).is_none());
+        s.begin_body();
+        let tail = s.split(1, 2, 0.5).unwrap();
+        assert_eq!(tail.start, 50);
+        assert_eq!(s.reserve(50, 49), (50, false));
     }
 
     #[test]
