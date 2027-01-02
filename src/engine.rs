@@ -31,6 +31,7 @@ pub(crate) struct DownloadStats {
 /// 任务运行上下文（由 manager 构造）。
 pub(crate) struct RunContext {
     pub throttles: Arc<OriginThrottles>,
+    pub last_response: ResponseOrigin,
     pub worker: WorkerSlot,
     /// 全局段许可（跨任务共享），限制聚合连接数（issue #5）。
     pub segment_sem: Arc<tokio::sync::Semaphore>,
@@ -190,6 +191,31 @@ struct Origins {
     next_cleanup: Option<Instant>,
 }
 
+const MAX_RETAINED_ORIGINS: usize = 256;
+
+impl Origins {
+    fn make_room(&mut self) {
+        if self.gates.len() < MAX_RETAINED_ORIGINS {
+            return;
+        }
+        // 活跃请求与冷却期必须继续共享同一把信号量。
+        let mut idle: Vec<_> = self
+            .gates
+            .iter()
+            .filter(|(_, g)| Arc::strong_count(g) == 1 && g.current().is_none())
+            .map(|(key, gate)| (gate.stats.lock().unwrap().last_activity(), key.clone()))
+            .collect();
+        idle.sort_unstable();
+        let count = self.gates.len() - MAX_RETAINED_ORIGINS + 1;
+        for (_, key) in idle.into_iter().take(count.max(MAX_RETAINED_ORIGINS / 8)) {
+            self.gates.remove(&key);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ResponseOrigin(StdMutex<Option<(String, Arc<Throttle>)>>);
+
 #[derive(Default)]
 pub(crate) struct OriginThrottles(StdMutex<Origins>);
 
@@ -206,6 +232,9 @@ impl OriginThrottles {
             entries
                 .redirects
                 .retain(|_, weak| weak.upgrade().is_some_and(|gate| gate.current().is_some()));
+            if entries.gates.len() > MAX_RETAINED_ORIGINS {
+                entries.make_room();
+            }
             entries.next_cleanup = Some(now + RECOVERY_WINDOW);
         }
         if follow_alias {
@@ -219,11 +248,12 @@ impl OriginThrottles {
                 }
             }
         }
-        entries
-            .gates
-            .entry(url.origin().ascii_serialization())
-            .or_default()
-            .clone()
+        let key = url.origin().ascii_serialization();
+        if let Some(gate) = entries.gates.get(&key) {
+            return gate.clone();
+        }
+        entries.make_room();
+        entries.gates.entry(key).or_default().clone()
     }
 
     fn failed_send(&self, url: &str, range: bool) {
@@ -234,15 +264,6 @@ impl OriginThrottles {
                 .unwrap()
                 .response(None, range);
         }
-    }
-
-    fn response(&self, resp: &reqwest::Response, range: bool) -> Arc<Throttle> {
-        let gate = self.gate(resp.url(), false);
-        gate.stats
-            .lock()
-            .unwrap()
-            .response(Some(resp.status().as_u16()), range);
-        gate
     }
 
     fn limit(&self, requested: &str, resp: &reqwest::Response) {
@@ -326,20 +347,35 @@ struct RequestSlot {
 }
 
 impl RunContext {
+    fn response(&self, resp: &reqwest::Response, range: bool) -> Arc<Throttle> {
+        let gate = self.throttles.gate(resp.url(), false);
+        gate.stats
+            .lock()
+            .unwrap()
+            .response(Some(resp.status().as_u16()), range);
+        *self.last_response.0.lock().unwrap() =
+            Some((resp.url().origin().ascii_serialization(), gate.clone()));
+        gate
+    }
+
     pub(crate) fn log_origin_stats(&self) {
-        let Ok(url) = reqwest::Url::parse(&self.current_url()) else {
-            return;
+        let (origin, gate) = match self.last_response.0.lock().unwrap().take() {
+            Some(response) => response,
+            None => {
+                let Ok(url) = reqwest::Url::parse(&self.current_url()) else {
+                    return;
+                };
+                (
+                    url.origin().ascii_serialization(),
+                    self.throttles.gate(&url, false),
+                )
+            }
         };
-        let gate = self.throttles.gate(&url, false);
         let stats = *gate.stats.lock().unwrap();
         if stats.fresh(Instant::now()) {
             self.log_task(
                 LogLevel::Debug,
-                format!(
-                    "[origin_stats] {} {}",
-                    url.origin().ascii_serialization(),
-                    stats.summary()
-                ),
+                format!("[origin_stats] {} {}", origin, stats.summary()),
             );
         }
     }
@@ -745,6 +781,7 @@ pub(crate) struct Engine;
 
 /// 段失败类别。
 enum SegFailure {
+    Sync(std::io::Error),
     Cancelled,
     /// 真错误：重试轮次耗尽（保留 `.part`，由上层决定是否让用户重试/续传）。
     Exhausted(String),
@@ -758,6 +795,7 @@ type SegmentOutcome = (u32, Result<(), SegFailure>);
 
 #[derive(Debug)]
 enum SegError {
+    Sync(std::io::Error),
     RateLimited(String),
     Cancelled,
     /// 真错误：扣 `max_retries` 预算。`timeout` 标记「零字节 + 超时」类失败，
@@ -1061,6 +1099,15 @@ impl Engine {
                                     retry_at.remove(&idx);
                                 }
                                 Err(SegFailure::Cancelled) => {}
+                                Err(SegFailure::Sync(error)) => {
+                                    reporter.abort();
+                                    set.shutdown().await;
+                                    refresh_bitmap(&mut part_meta, &segments);
+                                    if part_meta.save(&meta_path).await.is_err() {
+                                        let _ = tokio::fs::remove_file(&meta_path).await;
+                                    }
+                                    return Err(DownloadError::Io(error));
+                                }
                                 Err(SegFailure::RangeIgnored(reason)) => {
                                     ctx.clear_segment_speed(idx);
                                     ctx.log_task(
@@ -1440,6 +1487,7 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
         let (reason, timeout, limited) = match result {
             Ok(()) => return (idx, Ok(())),
             Err(SegError::Cancelled) => return (idx, Err(SegFailure::Cancelled)),
+            Err(SegError::Sync(error)) => return (idx, Err(SegFailure::Sync(error))),
             Err(SegError::Rebuild(snapshot)) => {
                 let limit = ctx.options.watchdog_rebuild_limit.max(1);
                 if rebuilds >= limit {
@@ -1560,6 +1608,52 @@ async fn run_segment(ctx: Arc<RunContext>, mut seg: Segment) -> SegmentOutcome {
     }
 }
 
+async fn sync_with_retry<F, Fut>(
+    seg: &Segment,
+    flush: std::io::Result<()>,
+    mut sync: F,
+) -> Result<(), SegError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    use std::io::ErrorKind;
+    // flush 失败可能丢失后台写入，不能用再次同步代替重写。仅重试临时同步错误。
+    let error = match flush {
+        Err(error) => error,
+        Ok(()) => {
+            let mut retries = 0;
+            loop {
+                match sync().await {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if retries < 2
+                            && matches!(
+                                error.kind(),
+                                ErrorKind::Interrupted
+                                    | ErrorKind::WouldBlock
+                                    | ErrorKind::TimedOut
+                                    | ErrorKind::ResourceBusy
+                            ) =>
+                    {
+                        sleep(Duration::from_millis(50 << retries)).await;
+                        retries += 1;
+                    }
+                    Err(error) => break error,
+                }
+            }
+        }
+    };
+    seg.end_body();
+    seg.downloaded.store(0, Ordering::Relaxed);
+    Err(SegError::Sync(error))
+}
+
+async fn sync_segment(file: &mut tokio::fs::File, seg: &Segment) -> Result<(), SegError> {
+    let flush = file.flush().await;
+    sync_with_retry(seg, flush, || file.sync_data()).await
+}
+
 /// 单段单次尝试：Range 请求 + 流式写盘 + 看门狗。
 async fn try_segment_once(
     ctx: &Arc<RunContext>,
@@ -1611,7 +1705,7 @@ async fn try_segment_once(
             })
         }
     };
-    let origin = ctx.throttles.response(&resp, true);
+    let origin = ctx.response(&resp, true);
     let mut first_byte = None;
     let status = resp.status();
     ctx.log_task(
@@ -1728,6 +1822,10 @@ async fn try_segment_once(
                                 reason: format!("写 .part 失败: {e}"),
                                 timeout: false,
                             })?;
+                        // 最后一块同步成功后才发布进度，避免暂停时把未确认的段标成完成。
+                        if cut || seg.start + seg.downloaded.load(Ordering::Relaxed) + take as u64 > requested_end {
+                            sync_segment(&mut file, seg).await?;
+                        }
                         seg.downloaded.fetch_add(take as u64, Ordering::Relaxed);
                         ctx.stats.downloaded.fetch_add(take as u64, Ordering::Relaxed);
                         if let Some(l) = &ctx.limiter {
@@ -1735,9 +1833,6 @@ async fn try_segment_once(
                         }
                         if cut {
                             drop(stream);
-                            file.sync_data().await.map_err(|e| SegError::Retryable {
-                                reason: format!("sync .part 失败: {e}"), timeout: false,
-                            })?;
                             origin.completed_body(attempt_started, first_byte,
                                 seg.downloaded.load(Ordering::Relaxed) - attempt_start_bytes);
                             ctx.mark_host_alive(&host_of(url));
@@ -1759,11 +1854,7 @@ async fn try_segment_once(
                         return Err(stalled(reason));
                     }
                     None => {
-                        file.sync_data().await
-                            .map_err(|e| SegError::Retryable {
-                                reason: format!("sync .part 失败: {e}"),
-                                timeout: false,
-                            })?;
+                        if !seg.finished() { sync_segment(&mut file, seg).await?; }
                         if seg.finished() {
                             origin.completed_body(attempt_started, first_byte,
                                 seg.downloaded.load(Ordering::Relaxed) - attempt_start_bytes);
@@ -1958,7 +2049,7 @@ async fn try_streamed_once(
             ctx.throttles
                 .failed_send(&request_url, range_header.is_some())
         })?;
-        let origin = ctx.throttles.response(&resp, range_header.is_some());
+        let origin = ctx.response(&resp, range_header.is_some());
         let status = resp.status();
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
             && resume_from > 0
@@ -2800,6 +2891,70 @@ mod tests {
         }
         assert!(super::split_plan(300_000, 200_000.0, None, stats.setup(), true).is_none());
         assert!(super::split_plan(300_000, 300_000.0, None, 0.1, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_sync_errors_retry_before_success_or_terminal_failure() {
+        use super::{sync_with_retry, Ordering, SegError, Segment};
+        use std::io::{Error, ErrorKind};
+        let seg = Segment::new(0, 0, 99);
+        seg.downloaded.store(90, Ordering::Relaxed);
+        let mut attempts = 0;
+        sync_with_retry(&seg, Ok(()), || {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(Error::from(ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(seg.downloaded.load(Ordering::Relaxed), 90);
+        attempts = 0;
+        let result = sync_with_retry(&seg, Ok(()), || {
+            attempts += 1;
+            std::future::ready(Err(Error::from(ErrorKind::TimedOut)))
+        })
+        .await;
+        assert!(matches!(result, Err(SegError::Sync(_))));
+        assert_eq!(attempts, 3);
+        assert_eq!(seg.downloaded.load(Ordering::Relaxed), 0);
+        seg.downloaded.store(90, Ordering::Relaxed);
+        let result = sync_with_retry(
+            &seg,
+            Err(Error::from(ErrorKind::WriteZero)),
+            || -> std::future::Ready<std::io::Result<()>> {
+                panic!("flush 失败后不能用 sync 确认写入")
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(SegError::Sync(_))));
+        assert_eq!(seg.downloaded.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn retained_origins_are_bounded_without_evicting_busy_or_cooling_gates() {
+        let origins = super::OriginThrottles::default();
+        let gate = |n| {
+            origins.gate(
+                &reqwest::Url::parse(&format!("https://h{n}.example")).unwrap(),
+                false,
+            )
+        };
+        let busy = gate(0);
+        let cooling = gate(1);
+        *cooling.until.lock().unwrap() =
+            Some(super::Instant::now() + super::Duration::from_secs(60));
+        let weak = std::sync::Arc::downgrade(&cooling);
+        drop(cooling);
+        for i in 2..(super::MAX_RETAINED_ORIGINS * 3) {
+            gate(i).stats.lock().unwrap().response(Some(200), false);
+        }
+        assert!(origins.0.lock().unwrap().gates.len() <= super::MAX_RETAINED_ORIGINS);
+        assert!(std::sync::Arc::ptr_eq(&busy, &gate(0)));
+        assert!(std::sync::Arc::ptr_eq(&weak.upgrade().unwrap(), &gate(1)));
     }
 
     #[test]

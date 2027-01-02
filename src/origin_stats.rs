@@ -21,6 +21,10 @@ pub(crate) struct OriginStats {
 }
 
 impl OriginStats {
+    pub fn last_activity(&self) -> Option<Instant> {
+        self.last
+    }
+
     pub fn fresh(&self, now: Instant) -> bool {
         self.last
             .is_some_and(|last| now.saturating_duration_since(last) < TTL)

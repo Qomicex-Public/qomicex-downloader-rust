@@ -142,6 +142,45 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_reserve_and_split_cover_each_byte_once() {
+        let barrier = std::sync::Barrier::new(2);
+        let segments: Vec<_> = (0..1024)
+            .map(|_| {
+                let seg = Segment::new(0, 0, 999);
+                seg.begin_body();
+                seg
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                segments
+                    .iter()
+                    .map(|seg| {
+                        barrier.wait();
+                        let (head, _) = seg.reserve(600, 999);
+                        barrier.wait();
+                        let (rest, _) = seg.reserve(1000, 999);
+                        head + rest
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let tails: Vec<_> = segments
+                .iter()
+                .map(|seg| {
+                    barrier.wait();
+                    let tail = seg.split(1, 2, 0.5).unwrap();
+                    barrier.wait();
+                    tail
+                })
+                .collect();
+            for (written, tail) in writer.join().unwrap().into_iter().zip(tails) {
+                assert_eq!(written as u64, tail.start);
+                assert_eq!(written as u64 + tail.len(), 1000);
+            }
+        });
+    }
+
+    #[test]
     fn split_preserves_written_and_inflight_bytes() {
         let s = Segment::new(0, 100, 199);
         s.downloaded.store(60, Ordering::Relaxed);

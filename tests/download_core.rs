@@ -572,6 +572,32 @@ async fn tail_rescue_runs_once_and_keeps_exact_progress() {
 }
 
 #[tokio::test]
+async fn failed_redirect_reports_landing_origin_without_path() {
+    let target = MockServer::start(1024, Behavior::default()).await;
+    let source = MockServer::start(
+        1024,
+        Behavior {
+            redirect_to: Some(target.url("status404")),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tmp_dir("stats-redirect");
+    let m = DownloadManager::new(fast_opts(), 1);
+    let mut rx = m.subscribe();
+    let id = m.add(DownloadTask::new(source.url("redir"), dir.join("file")));
+    assert_eq!(
+        wait_terminal(&m, id, Duration::from_secs(5)).await,
+        TaskState::Failed
+    );
+    let logs = drain_events(&mut rx);
+    assert!(logs.iter().any(|event| matches!(event,DownloadEvent::Log{message,..}
+        if message.contains("[origin_stats]") && message.contains(&target.url("")) && !message.contains("status404"))));
+    m.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn origin_summary_separates_ports_and_excludes_query_and_path() {
     let servers = [
         MockServer::start(1024, Behavior::default()).await,
@@ -1354,9 +1380,9 @@ async fn dynamic_split_no_progress_overcount() {
 #[tokio::test]
 async fn idle_segment_rescues_tail_before_timer_and_resume_preserves_bytes() {
     let server = MockServer::start(
-        8 << 20,
+        2 << 20,
         Behavior {
-            throttle: Some((1 << 20, 6 << 20)),
+            throttle: Some((192 << 10, 350 << 10)),
             throttle_skip_first: true,
             metered_ranges: Some(Default::default()),
             ..Default::default()
@@ -1367,14 +1393,22 @@ async fn idle_segment_rescues_tail_before_timer_and_resume_preserves_bytes() {
     let dest = dir.join("file");
     let opts = DownloadOptions {
         split_threshold: 1024,
-        segment_size: 4 << 20,
+        segment_size: 1 << 20,
         max_segments: 2,
         split_sample_interval: Duration::from_secs(30),
         ..fast_opts()
     };
     let m = DownloadManager::new(opts, 1);
+    let mut rx = m.subscribe();
     let id = m.add(DownloadTask::new(server.url("file"), dest.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(rx.recv().await.unwrap(), DownloadEvent::Log { message, .. }
+                if message.contains("tail_rescue=true"))
+            {
+                break;
+            }
+        }
         while server.range_requests() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
